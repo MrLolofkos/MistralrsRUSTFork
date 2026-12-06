@@ -1,0 +1,31 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "mistralrs-qwen4": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Local Datacenter mistral.rs (Qwen4-35B Q6_K)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8081/v1",
+        "apiKey": "local-qwen4",
+        "timeout": 600000
+      },
+      "models": {
+        "default": {
+          "name": "Qwen4-35B-A3B-Heretic Q6_K (256K Rust/ASM)",
+          "reasoning": true,
+          "tool_call": true,
+          "limit": {
+            "context": 262144,
+            "input": 229376,
+            "output": 32768
+          },
+          "options": {
+            "temperature": 0.6,
+            "top_p": 0.95
+          }
+        }
+      }
+    }
+  },
+  "model": "mistralrs-qwen4/default"
+}
