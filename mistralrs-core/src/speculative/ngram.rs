@@ -18,7 +18,10 @@ use super::proposer::{
     SpeculativeProposal, SpeculativeProposalBatch, SpeculativeProposeBatchCtx, SpeculativeTokens,
 };
 
-/// Tight Pass-2 (local 4-gram) parameters tuned for MoE verify cost vs acceptance.
+/// Tight Pass-2 (local 4-gram) parameters tuned for MoE `ny4_asm` verify cost vs acceptance.
+/// 4-grams within the recent 512-token window catch repeating ASM/C/Rust/Python code & XML tool
+/// patterns with a 3-token draft (`batch=4` = exact single zero-spill Zen 3 `ny4_asm` tile!),
+/// while per-sequence adaptive backoff silences Pass 2 for 16..32 tokens on free-form prose.
 const PASS2_LOCAL_WINDOW: usize = 512;
 const PASS2_LOCAL_NGRAM: usize = 4;
 const PASS2_MAX_DRAFT_LEN: usize = 3;

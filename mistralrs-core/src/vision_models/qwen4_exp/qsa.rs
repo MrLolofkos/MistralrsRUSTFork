@@ -193,6 +193,15 @@ pub(super) struct QsaLayerUnpagedSnapshot {
     pub tail_aux: Option<Tensor>,
 }
 
+/// Zero-D2H GPU-resident rollback mark for contiguous MTP draft chaining:
+/// avoids copying `block_keys` to CPU on every speculative step.
+#[cfg(feature = "cuda")]
+#[derive(Clone)]
+pub(super) struct QsaDraftRollbackMark {
+    pub valid_len: usize,
+    pub saved_aux_tail: Option<Tensor>,
+}
+
 #[cfg(feature = "cuda")]
 struct QsaVerifyRollbackStash {
     prev_len: usize,
@@ -496,6 +505,44 @@ impl QsaAttention {
             st.verify_stash = None;
         }
         slot.pending_restore = Some(snap.clone());
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(super) fn snapshot_unpaged_draft_mark(&self) -> Result<Option<QsaDraftRollbackMark>> {
+        let slot = self
+            .unpaged_state
+            .lock()
+            .expect("QSA unpaged state poisoned");
+        let Some(st) = slot.state.as_ref() else {
+            return Ok(None);
+        };
+        let saved_aux_tail = if st.kv_on_host {
+            st.aux_tail
+                .as_ref()
+                .map(|t| t.contiguous())
+                .transpose()?
+        } else {
+            None
+        };
+        Ok(Some(QsaDraftRollbackMark {
+            valid_len: st.valid_len,
+            saved_aux_tail,
+        }))
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(super) fn restore_unpaged_draft_mark(&self, mark: &QsaDraftRollbackMark) {
+        let mut slot = self
+            .unpaged_state
+            .lock()
+            .expect("QSA unpaged state poisoned");
+        if let Some(st) = slot.state.as_mut() {
+            st.valid_len = st.valid_len.min(mark.valid_len);
+            if st.kv_on_host {
+                st.aux_tail = mark.saved_aux_tail.clone();
+            }
+            st.verify_stash = None;
+        }
     }
 
     #[cfg(feature = "cuda")]
@@ -1327,7 +1374,11 @@ impl QsaAttention {
             };
             let mut preserved_tail = None;
             let mut preserved_valid_len = 0usize;
-            if slot_guard.pending_restore.is_none() {
+            let pending_will_restore = slot_guard
+                .pending_restore
+                .as_ref()
+                .is_some_and(|s| b_sz == 1 && prev_len <= s.valid_len);
+            if !pending_will_restore {
                 if let Some(old) = slot_guard.state.as_ref() {
                     if old.b_sz == b_sz && prev_len > 0 {
                         let old_bps = old.cap / ratio;
@@ -1370,30 +1421,51 @@ impl QsaAttention {
         // Apply CPU-offloaded QSA snapshot from PrefixCacheManagerV2 hit (works across GPU<->Host
         // transitions and independent client switches without zeroing `block_keys`).
         if let Some(snap) = pending_restore {
-            if b_sz == 1 && prev_len == snap.valid_len {
-                let valid_blocks = snap.valid_len / ratio;
-                if valid_blocks > 0 && valid_blocks <= blocks_per_seq {
-                    let bk_dev = snap.block_keys.to_device(device)?.to_dtype(dtype)?;
-                    state.block_keys.slice_set(&bk_dev, 0, 0)?;
-                }
-                let tail_len = snap.valid_len % ratio;
-                if tail_len > 0 {
-                    if let Some(t_cpu) = &snap.tail_aux {
-                        let t_dev = t_cpu.to_device(device)?.to_dtype(dtype)?.contiguous()?;
-                        if want_host {
-                            state.aux_tail = Some(t_dev);
-                        } else if let Some(aux_raw) = state.aux_raw.as_ref() {
-                            let t_2d = t_dev.reshape((tail_len, aux_width))?;
-                            aux_raw.slice_set(&t_2d, 0, valid_blocks * ratio)?;
-                        }
-                    } else {
-                        state.aux_tail = None;
-                    }
-                } else {
-                    state.aux_tail = None;
-                }
-                state.valid_len = snap.valid_len;
+            if b_sz != 1 || prev_len > snap.valid_len {
+                candle_core::bail!(
+                    "QSA unpaged prefix restore mismatch: b_sz={b_sz}, prev_len={prev_len}, snap_valid_len={}",
+                    snap.valid_len
+                );
             }
+            let valid_blocks = prev_len / ratio;
+            let tail_len = prev_len % ratio;
+            if prev_len < snap.valid_len && tail_len > 0 {
+                candle_core::bail!(
+                    "QSA unpaged prefix restore cannot slice incomplete tail: prev_len={prev_len}, snap_valid_len={}",
+                    snap.valid_len
+                );
+            }
+            if valid_blocks > 0 {
+                if valid_blocks > blocks_per_seq {
+                    candle_core::bail!(
+                        "QSA unpaged prefix restore exceeds block_keys capacity: valid_blocks={valid_blocks}, blocks_per_seq={blocks_per_seq}"
+                    );
+                }
+                let bk_src = if valid_blocks == snap.block_keys.dim(0)? {
+                    snap.block_keys.clone()
+                } else {
+                    snap.block_keys.narrow(0, 0, valid_blocks)?
+                };
+                let bk_dev = bk_src.to_device(device)?.to_dtype(dtype)?;
+                state.block_keys.slice_set(&bk_dev, 0, 0)?;
+            }
+            if tail_len > 0 {
+                let Some(t_cpu) = &snap.tail_aux else {
+                    candle_core::bail!(
+                        "QSA unpaged prefix restore missing tail_aux for prev_len={prev_len} (tail_len={tail_len})"
+                    );
+                };
+                let t_dev = t_cpu.to_device(device)?.to_dtype(dtype)?.contiguous()?;
+                if want_host {
+                    state.aux_tail = Some(t_dev);
+                } else if let Some(aux_raw) = state.aux_raw.as_ref() {
+                    let t_2d = t_dev.reshape((tail_len, aux_width))?;
+                    aux_raw.slice_set(&t_2d, 0, valid_blocks * ratio)?;
+                }
+            } else {
+                state.aux_tail = None;
+            }
+            state.valid_len = prev_len;
         }
 
         // Helper to snapshot `block_keys[start_block..end_block]` before speculative verify mutation.
@@ -1608,7 +1680,20 @@ impl QsaAttention {
         }
         let prev_tail_len = prev_len % ratio;
         let combined = match state.aux_tail.as_ref() {
-            Some(tail) if prev_tail_len > 0 => Tensor::cat(&[tail, &step_aux], 1)?.contiguous()?,
+            Some(tail) if prev_tail_len > 0 => {
+                if tail.dim(1)? != prev_tail_len {
+                    candle_core::bail!(
+                        "QSA Host-KV aux_tail length mismatch: got {}, expected {prev_tail_len} at prev_len={prev_len}",
+                        tail.dim(1)?
+                    );
+                }
+                Tensor::cat(&[tail, &step_aux], 1)?.contiguous()?
+            }
+            None if prev_tail_len > 0 => {
+                candle_core::bail!(
+                    "QSA Host-KV missing aux_tail for misaligned prev_len={prev_len} (tail_len={prev_tail_len})"
+                );
+            }
             _ => step_aux,
         };
         let comb_len = combined.dim(1)?;
@@ -1897,6 +1982,14 @@ fn last_row_per_sequence(lens: &Tensor, n_seqs: usize) -> Result<Tensor> {
 }
 
 #[cfg(feature = "cuda")]
+std::thread_local! {
+    static HOST_KV_GATHER_BF16_SCRATCH: std::cell::RefCell<Vec<half::bf16>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static HOST_KV_GATHER_F16_SCRATCH: std::cell::RefCell<Vec<half::f16>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn gather_host_kv_blocks_to_gpu(
     k_cpu: &Tensor,
@@ -1923,42 +2016,56 @@ fn gather_host_kv_blocks_to_gpu(
             candle_core::bail!("Expected CPU storage for Host-KV QSA gather");
         };
         match cpu_storage {
-            CpuStorage::BF16(src) => {
-                let mut dst = vec![half::bf16::ZERO; total_elems];
+            CpuStorage::BF16(src) => HOST_KV_GATHER_BF16_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                if scratch.len() < total_elems {
+                    scratch.resize(total_elems, half::bf16::ZERO);
+                }
+                let dst = &mut scratch[..total_elems];
                 for (phys, &(seq, lb)) in gather_list.iter().enumerate() {
                     let t0 = lb * ratio;
                     let valid = kv_len.saturating_sub(t0).min(ratio);
-                    if valid == 0 {
-                        continue;
-                    }
                     let copy_len = valid * head_dim;
+                    let full_len = ratio * head_dim;
                     for g in 0..n_kv_heads {
-                        let src_off = ((seq * n_kv_heads + g) * cap + t0) * head_dim;
                         let dst_off = ((phys * n_kv_heads + g) * ratio) * head_dim;
-                        dst[dst_off..dst_off + copy_len]
-                            .copy_from_slice(&src[src_off..src_off + copy_len]);
+                        if copy_len > 0 {
+                            let src_off = ((seq * n_kv_heads + g) * cap + t0) * head_dim;
+                            dst[dst_off..dst_off + copy_len]
+                                .copy_from_slice(&src[src_off..src_off + copy_len]);
+                        }
+                        if copy_len < full_len {
+                            dst[dst_off + copy_len..dst_off + full_len].fill(half::bf16::ZERO);
+                        }
                     }
                 }
-                Tensor::from_vec(dst, (u_total, n_kv_heads, ratio, head_dim), device)
-            }
-            CpuStorage::F16(src) => {
-                let mut dst = vec![half::f16::ZERO; total_elems];
+                Tensor::from_slice(dst, (u_total, n_kv_heads, ratio, head_dim), device)
+            }),
+            CpuStorage::F16(src) => HOST_KV_GATHER_F16_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                if scratch.len() < total_elems {
+                    scratch.resize(total_elems, half::f16::ZERO);
+                }
+                let dst = &mut scratch[..total_elems];
                 for (phys, &(seq, lb)) in gather_list.iter().enumerate() {
                     let t0 = lb * ratio;
                     let valid = kv_len.saturating_sub(t0).min(ratio);
-                    if valid == 0 {
-                        continue;
-                    }
                     let copy_len = valid * head_dim;
+                    let full_len = ratio * head_dim;
                     for g in 0..n_kv_heads {
-                        let src_off = ((seq * n_kv_heads + g) * cap + t0) * head_dim;
                         let dst_off = ((phys * n_kv_heads + g) * ratio) * head_dim;
-                        dst[dst_off..dst_off + copy_len]
-                            .copy_from_slice(&src[src_off..src_off + copy_len]);
+                        if copy_len > 0 {
+                            let src_off = ((seq * n_kv_heads + g) * cap + t0) * head_dim;
+                            dst[dst_off..dst_off + copy_len]
+                                .copy_from_slice(&src[src_off..src_off + copy_len]);
+                        }
+                        if copy_len < full_len {
+                            dst[dst_off + copy_len..dst_off + full_len].fill(half::f16::ZERO);
+                        }
                     }
                 }
-                Tensor::from_vec(dst, (u_total, n_kv_heads, ratio, head_dim), device)
-            }
+                Tensor::from_slice(dst, (u_total, n_kv_heads, ratio, head_dim), device)
+            }),
             _ => candle_core::bail!(
                 "Host-KV QSA gather requires BF16/F16, got {:?}",
                 src_tensor.dtype()

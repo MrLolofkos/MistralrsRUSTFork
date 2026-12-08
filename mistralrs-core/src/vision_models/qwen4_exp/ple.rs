@@ -524,6 +524,40 @@ impl PleLayer {
         self.forward_with_device_emb(hidden_states, &emb_dev, state, layout)
     }
 
+    #[cfg(feature = "cuda")]
+    pub(super) fn forward_with_prefetched_emb_and_stash(
+        &self,
+        hidden_states: &Tensor,
+        emb_cpu: &Tensor,
+        state: &PleState<'_>,
+        layout: &crate::cuda::qwen4_exp::TokenLayout,
+        conv_inputs_out: Option<&mut Option<Tensor>>,
+    ) -> Result<Tensor> {
+        let emb_dev = emb_cpu
+            .to_device(hidden_states.device())?
+            .to_dtype(hidden_states.dtype())?;
+        let dims = hidden_states.dims().to_vec();
+        let width = dims[dims.len() - 1];
+        let flat = hidden_states.reshape(((), width))?;
+        let n_tokens = flat.dim(0)?;
+        let emb = emb_dev.reshape((n_tokens, self.cfg.embed_dim))?;
+        let (gated, normed) = self.gate(&emb, &flat)?;
+        if let Some(out) = conv_inputs_out {
+            *out = Some(normed.clone());
+        }
+        let out = crate::cuda::qwen4_exp::ple_conv(crate::cuda::qwen4_exp::PleConvArgs {
+            normed: &normed,
+            gated: &gated,
+            residual: &flat,
+            weight: &self.conv_weight,
+            state_pool: state.conv,
+            slots: state.slots,
+            layout,
+            dilation: self.cfg.conv_dilation(),
+        })?;
+        out.reshape(dims)
+    }
+
     /// `hidden_states + ple(hidden_states, tokens)`, advancing the per-sequence state. `conv_inputs_out`
     /// receives the `[tokens, hc * hidden]` rows appended to the conv history.
     pub(super) fn forward(

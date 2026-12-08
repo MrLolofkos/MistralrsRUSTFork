@@ -336,7 +336,7 @@ impl ToolCallState {
 
         let visible_text = parsed_content.unwrap_or_else(|| raw_text.to_string());
         let parse_text = parser_text.unwrap_or(&visible_text);
-        let (mut content, tool_calls) = self
+        let (mut content, mut tool_calls) = self
             .matcher
             .get_call_with_content(parse_text)
             .map_err(candle_core::Error::msg)?;
@@ -346,6 +346,27 @@ impl ToolCallState {
                 .get_call_with_content(&visible_text)
                 .map_err(candle_core::Error::msg)?
                 .0;
+        }
+        let mut reasoning_content = reasoning_content;
+        if tool_calls.is_empty() && visible_text.trim().is_empty() {
+            if let Some(ref reasoning) = reasoning_content {
+                if let Some(tc_idx) = reasoning.rfind("<tool_call>") {
+                    let tail = &reasoning[tc_idx..];
+                    if tail.contains("</tool_call>") {
+                        if let Ok((rescued_content, rescued_calls)) =
+                            self.matcher.get_call_with_content(tail)
+                        {
+                            if !rescued_calls.is_empty() {
+                                tool_calls = rescued_calls;
+                                content = rescued_content;
+                                let trimmed = reasoning[..tc_idx].trim_end();
+                                reasoning_content =
+                                    (!trimmed.is_empty()).then(|| trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+            }
         }
         if !tool_calls.is_empty() {
             self.obligation

@@ -113,6 +113,10 @@ pub trait SpeculativeTargetMixin {
         false
     }
 
+    fn supports_contiguous_mtp(&self) -> bool {
+        false
+    }
+
     fn supports_recurrent_speculative_checkpoints(&self) -> bool {
         false
     }

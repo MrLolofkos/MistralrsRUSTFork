@@ -151,6 +151,16 @@ pub(crate) fn cache_finished_sequence<P: Pipeline + ?Sized>(
     prefix_cacher: &mut PrefixCacheManagerV2,
     seq: &mut Sequence,
 ) -> Result<()> {
+    let prefix_len = seq.get_all_toks().len();
+    cache_prefix_sequence(this, prefix_cacher, seq, prefix_len)
+}
+
+pub(crate) fn cache_prefix_sequence<P: Pipeline + ?Sized>(
+    this: &P,
+    prefix_cacher: &mut PrefixCacheManagerV2,
+    seq: &mut Sequence,
+    prefix_len: usize,
+) -> Result<()> {
     if !prefix_cacher.accepts_sequence_cache() {
         return Ok(());
     }
@@ -192,9 +202,19 @@ pub(crate) fn cache_finished_sequence<P: Pipeline + ?Sized>(
             return Ok(());
         }
     };
-    prefix_cacher.add_sequence_with_aux(seq, recurrent_snapshots, unpaged_aux);
+    prefix_cacher.add_sequence_prefix_with_aux(seq, prefix_len, recurrent_snapshots, unpaged_aux);
     prefix_cacher.evict_caches()?;
     Ok(())
+}
+
+fn tool_call_continuation_grammar_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("MISTRALRS_TOOL_CALL_GRAMMAR")
+            .ok()
+            .map(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"))
+            .unwrap_or(true)
+    })
 }
 
 pub(crate) async fn finish_or_add_toks_to_seq(
@@ -247,20 +267,58 @@ pub(crate) async fn finish_or_add_toks_to_seq(
 
     // If we can have a tool and we got a tool, stop the sequence early.
     // Doesn't conflict with the logic below because it does the same thing anyway.
+    let mut active_tool_call_buffer = false;
     if let Some(d) = tool_detection_text(seq, hidden_stop.as_deref()) {
         if let Some(ref mut state) = seq.tool_call_state {
-            let (_tool_use_still_possible, tool_use_is_done) = state.prefix_status(d.as_str())?;
+            let (tool_use_still_possible, tool_use_is_done) = state.prefix_status(d.as_str())?;
+            active_tool_call_buffer = tool_use_still_possible && !tool_use_is_done;
 
             if tool_use_is_done && state.stops_after_complete_tool_call() {
                 if let Ok(tools) = state.complete_if_tool_call(d.as_str()) {
                     if !tools.is_empty() {
                         seq.set_state(SequenceState::Done(StopReason::Eos));
                         is_done = Some(StopReason::Eos);
+                        active_tool_call_buffer = false;
                     }
                 }
             }
         }
     };
+
+    // Real-time LoopGuard (Layer 2 & 3 anti-degradation + anti-freeze protection):
+    // - Inside <think>: breaks repetition or verbatim prompt-relapse loops by closing </think> cleanly.
+    // - Inside <tool_call>/content: breaks infinite runaway loops and prevents 15-min silent stalls.
+    if is_done.is_none() {
+        if active_tool_call_buffer {
+            seq.bump_tool_buffer_tokens();
+        } else {
+            seq.reset_tool_buffer_tokens();
+        }
+        match seq.check_generation_loop(active_tool_call_buffer) {
+            crate::sequence::LoopAction::None => {}
+            crate::sequence::LoopAction::CloseReasoning(reason) => {
+                if seq.force_close_reasoning_now(this.tokenizer()) {
+                    tracing::warn!(
+                        sequence_id = seq.id(),
+                        generated = seq.generated_len(),
+                        reason,
+                        "LoopGuard: detected reasoning loop -> forcing clean </think> closure"
+                    );
+                }
+            }
+            crate::sequence::LoopAction::StopGeneration(reason) => {
+                tracing::warn!(
+                    sequence_id = seq.id(),
+                    generated = seq.generated_len(),
+                    tool_buffer_tokens = seq.tool_buffer_tokens(),
+                    reason,
+                    "LoopGuard: breaking runaway generation loop cleanly"
+                );
+                seq.set_state(SequenceState::Done(StopReason::Eos));
+                is_done = Some(StopReason::Eos);
+            }
+        }
+    }
 
     // Mid-stream grammar activation for tool calls.
     // When a tool call prefix is detected and no grammar is already active,
@@ -269,7 +327,10 @@ pub(crate) async fn finish_or_add_toks_to_seq(
     // Skip when the sequence is already done: peek_delta() still contains
     // the tool call prefix from earlier generation, which would spuriously
     // re-activate the grammar on a completed sequence.
-    if matches!(seq.recognizer, SequenceRecognizer::None) && is_done.is_none() {
+    if tool_call_continuation_grammar_enabled()
+        && matches!(seq.recognizer, SequenceRecognizer::None)
+        && is_done.is_none()
+    {
         let text = tool_detection_text(seq, None);
         let grm = seq
             .tool_call_state
@@ -385,10 +446,25 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                         content_delta = parsed.content;
                         let parsed_tool_use_is_done = parsed.tool_use_is_done;
                         let _parsed_tool_use_still_possible = parsed.tool_use_still_possible;
-                        if parsed_tool_use_is_done || !parsed.tool_calls.is_empty() {
-                            is_done = Some(StopReason::ToolCalls);
+                        if !parsed.tool_calls.is_empty() && seq.is_cross_turn_identical_tool_loop()
+                        {
+                            tracing::warn!(
+                                sequence_id = seq.id(),
+                                "LoopGuard: suppressed 4th consecutive identical tool call across turns to prevent zombie spam loop"
+                            );
+                            seq.set_state(SequenceState::Done(StopReason::Eos));
+                            is_done = Some(StopReason::Eos);
+                            content_delta = Some(
+                                "\n[LoopGuard] Остановлен повтор идентичного вызова инструмента 4 раза подряд без изменений — прерываю цикл для анализа проблемы."
+                                    .to_string(),
+                            );
+                            Vec::new()
+                        } else {
+                            if parsed_tool_use_is_done || !parsed.tool_calls.is_empty() {
+                                is_done = Some(StopReason::ToolCalls);
+                            }
+                            parsed.tool_calls
                         }
-                        parsed.tool_calls
                     } else {
                         Vec::new()
                     };
@@ -550,6 +626,37 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                 ));
                 this.reset_non_granular_state();
             }
+        } else if seq.get_mut_group().is_chat
+            && seq.tool_buffer_tokens() > 0
+            && seq.tool_buffer_tokens() % 32 == 0
+        {
+            // Emit a valid empty OpenAI SSE delta every 32 buffered tool-call tokens so OpenCode /
+            // `@ai-sdk/openai-compatible` never triggers `Timed out waiting for response data`
+            // during large legitimate file-edit tool calls, and client disconnects abort promptly.
+            seq.add_streaming_chunk_choice_to_group(crate::ChunkChoice {
+                delta: crate::Delta {
+                    content: Some(String::new()),
+                    role: "assistant".to_string(),
+                    tool_calls: None,
+                    reasoning_content: None,
+                    audio: None,
+                },
+                index: seq.get_response_index(),
+                finish_reason: None,
+                stop_sequence: None,
+                logprobs: None,
+            });
+            if seq
+                .get_mut_group()
+                .maybe_send_streaming_response(seq, this.name().clone(), None)
+                .await
+                .is_err()
+            {
+                seq.set_state(crate::sequence::SequenceState::Done(
+                    crate::sequence::StopReason::Canceled,
+                ));
+                this.reset_non_granular_state();
+            }
         }
 
         // Handle Done state regardless of tool detection - must be outside the tool_use check
@@ -654,11 +761,22 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                         tool_use_is_done: false,
                     }
                 };
-                let text_new = parsed.content;
-                let tool_calls = parsed.tool_calls;
+                let mut text_new = parsed.content;
+                let mut tool_calls = parsed.tool_calls;
                 let reasoning_content = parsed.reasoning_content;
 
-                if !tool_calls.is_empty() {
+                if !tool_calls.is_empty() && seq.is_cross_turn_identical_tool_loop() {
+                    tracing::warn!(
+                        sequence_id = seq.id(),
+                        "LoopGuard: suppressed 4th consecutive identical tool call across turns to prevent zombie spam loop"
+                    );
+                    tool_calls.clear();
+                    text_new = Some(
+                        "[LoopGuard] Остановлен повтор идентичного вызова инструмента 4 раза подряд без изменений — прерываю цикл для анализа проблемы."
+                            .to_string(),
+                    );
+                    reason = StopReason::Eos;
+                } else if !tool_calls.is_empty() {
                     reason = StopReason::ToolCalls;
                 }
 

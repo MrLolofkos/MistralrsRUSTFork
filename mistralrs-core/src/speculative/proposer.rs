@@ -469,22 +469,60 @@ pub fn sample_draft_rows(
         );
     }
     #[cfg(feature = "cuda")]
-    if batch > 1 && logits.device().is_cuda() {
+    if batch >= 1 && logits.device().is_cuda() {
         let samplers = sequences
             .iter()
             .map(|seq| seq.sampler())
             .collect::<Vec<_>>();
-        if samplers.iter().all(|sampler| {
-            sampler.cuda_batch_sampling_plan(false).is_some_and(|plan| {
-                matches!(plan.kind, crate::sampler::CudaBatchSamplingKind::Greedy)
-            })
-        }) {
-            let packed = samplers[0].sample_cuda_top1_batch(&logits.contiguous()?)?;
-            let tokens = packed
+        if samplers
+            .iter()
+            .all(|sampler| sampler.cuda_resident_sampling_plan(false).is_some())
+        {
+            let plans: Vec<_> = samplers
                 .iter()
-                .zip(&samplers)
-                .map(|(row, sampler)| Ok(sampler.sample_cuda_top1_row(row)?.token))
-                .collect::<Result<Vec<_>>>()?;
+                .map(|sampler| {
+                    sampler
+                        .cuda_resident_sampling_plan(false)
+                        .expect("validated resident sampling plan")
+                })
+                .collect();
+            let all_greedy = plans.iter().all(|plan| plan.kind.is_argmax());
+            let tokens = if all_greedy {
+                let packed = samplers[0].sample_cuda_top1_batch(&logits.contiguous()?)?;
+                packed
+                    .iter()
+                    .zip(&samplers)
+                    .map(|(row, sampler)| Ok(sampler.sample_cuda_top1_row(row)?.token))
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                let mut params = Vec::with_capacity(batch);
+                for (seq, plan) in sequences.iter().zip(&plans) {
+                    let top_k = match plan.kind {
+                        crate::sampler::CudaBatchSamplingKind::Greedy => 1,
+                        crate::sampler::CudaBatchSamplingKind::TopK { k } => k,
+                        crate::sampler::CudaBatchSamplingKind::Categorical => {
+                            unreachable!("resident sampling excludes categorical plans")
+                        }
+                    };
+                    let uniform = if plan.kind.is_argmax() {
+                        0.0
+                    } else {
+                        let sequence_rng = seq.sampling_rng(rng);
+                        let mut guard = sequence_rng.lock().expect("could not lock rng mutex");
+                        crate::sampler::Sampler::draw_cuda_resident_uniform(&mut guard)
+                    };
+                    params.push(crate::ops::CudaTopKSamplingParams {
+                        inverse_temperature: plan.inverse_temperature,
+                        top_k,
+                        top_p: plan.top_p,
+                        min_p: plan.min_p,
+                        uniform,
+                    });
+                }
+                samplers[0]
+                    .submit_cuda_topk_batch_owned(&logits.contiguous()?, &params)?
+                    .complete()?
+            };
             for (context, token) in contexts.iter_mut().zip(&tokens) {
                 context.push(*token);
             }

@@ -141,6 +141,8 @@ pub(crate) struct ReasoningBudget {
     limit: Option<TokenBudget>,
     reasoning_tokens: usize,
     pending_delimiter_tokens: usize,
+    force_immediate: bool,
+    last_ended_boundary: bool,
 }
 
 impl ReasoningBudget {
@@ -150,6 +152,8 @@ impl ReasoningBudget {
             limit: None,
             reasoning_tokens: 0,
             pending_delimiter_tokens: 0,
+            force_immediate: false,
+            last_ended_boundary: false,
         }
     }
 
@@ -159,6 +163,28 @@ impl ReasoningBudget {
             limit: None,
             reasoning_tokens: 0,
             pending_delimiter_tokens: 0,
+            force_immediate: false,
+            last_ended_boundary: false,
+        }
+    }
+
+    /// Trigger immediate closing of the active reasoning block (e.g. when `LoopGuard`
+    /// detects a reasoning repetition/copy-paste loop). Lazily attaches a `TokenBudget`
+    /// using `tokenizer` if no explicit `reasoning_max_tokens` limit was configured.
+    pub(crate) fn force_close_now(&mut self, tokenizer: Option<Arc<Tokenizer>>) -> bool {
+        if self.parser.force_text(usize::MAX, 0).is_none() {
+            return false;
+        }
+        if self.limit.is_none() {
+            if let Some(tok) = tokenizer {
+                let _ = self.set_limit(self.reasoning_tokens(), tok);
+            }
+        }
+        if self.limit.is_some() {
+            self.force_immediate = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -201,8 +227,25 @@ impl ReasoningBudget {
             return Ok(None);
         };
         if limit.forced_tokens.as_slice().is_empty() {
-            if let Some(closing) = self.parser.force_text(used, limit.max_tokens) {
-                limit.forced_tokens = encode_closing(&limit.tokenizer, &closing)?.into_iter();
+            // Soft sentence-boundary grace window (+32 tokens for budgets >= 128) prevents
+            // mid-word truncation while `force_immediate` (LoopGuard) closes instantaneously.
+            let soft_grace = if limit.max_tokens >= 128 { 32 } else { 0 };
+            let should_force = self.force_immediate
+                || (used >= limit.max_tokens
+                    && (self.last_ended_boundary
+                        || used >= limit.max_tokens.saturating_add(soft_grace)));
+            if should_force {
+                let eff_limit = if self.force_immediate {
+                    0
+                } else {
+                    limit.max_tokens
+                };
+                if let Some(closing) = self.parser.force_text(used, eff_limit) {
+                    limit.forced_tokens = encode_closing(&limit.tokenizer, &closing)?.into_iter();
+                    self.force_immediate = false;
+                } else {
+                    self.force_immediate = false;
+                }
             }
         }
         Ok(limit.forced_tokens.next())
@@ -234,6 +277,21 @@ impl ReasoningBudget {
         self.limit.is_some()
     }
 
+    /// Returns `true` only when the next token could actually be overridden by this budget
+    /// (queued forced delimiter tokens, immediate LoopGuard close, or actively inside reasoning
+    /// at/past `max_tokens`). Leaves all other steps on the zero-copy GPU-resident CUDA sampler!
+    #[cfg(feature = "cuda")]
+    pub(crate) fn might_force_next_token(&self) -> bool {
+        let Some(limit) = self.limit.as_ref() else {
+            return false;
+        };
+        if !limit.forced_tokens.as_slice().is_empty() || self.force_immediate {
+            return true;
+        }
+        let used = self.reasoning_tokens();
+        used >= limit.max_tokens && self.parser.force_text(used, limit.max_tokens).is_some()
+    }
+
     fn closing_text(&self) -> &str {
         match &self.parser {
             BudgetParser::Tag(parser) => parser.closing_text(),
@@ -247,6 +305,16 @@ impl ReasoningBudget {
     }
 
     pub(crate) fn observe_token(&mut self, bytes: &[u8], is_special: bool) {
+        if !is_special {
+            // Only treat punctuation tokens WITHOUT trailing whitespace as a soft-close boundary:
+            // Jinja templates (`reasoning | trim + '</think>'`) strip trailing spaces/newlines before
+            // `</think>`, so closing right on `.` / `!` / `?` / `;` / `:` (before the next token's
+            // leading space/newline) guarantees 100% exact token-for-token PrefixCache hits on Turn N+1!
+            self.last_ended_boundary = matches!(
+                bytes.last().copied(),
+                Some(b'.' | b'!' | b'?' | b';' | b':')
+            );
+        }
         match &mut self.parser {
             BudgetParser::Tag(parser) => {
                 let previous_bytes = parser.reasoning_bytes();
@@ -490,5 +558,62 @@ mod tests {
             assert_eq!(budget.reasoning_tokens(), 0);
             assert_eq!(budget.force_text(0), None);
         }
+    }
+
+    #[test]
+    fn soft_boundary_grace_waits_for_sentence_end_then_caps_at_32() {
+        let tokenizer = Arc::new(native_tag_tokenizer(&["<think>", "</think>"]));
+        let mut budget = think_budget();
+        budget.set_limit(128, tokenizer.clone()).unwrap();
+        for _ in 0..128 {
+            budget.observe_token(b"word", false);
+        }
+        // At exact limit mid-sentence, grace window allows finishing the sentence.
+        assert_eq!(budget.next_token().unwrap(), None);
+        // Once a sentence boundary arrives within grace (+32), it closes immediately.
+        budget.observe_token(b"done.", false);
+        let forced = budget.next_token().unwrap();
+        assert_eq!(forced, tokenizer.token_to_id("</think>"));
+
+        // Without any sentence boundary, grace caps hard at limit + 32.
+        let mut budget2 = think_budget();
+        budget2.set_limit(128, tokenizer.clone()).unwrap();
+        for _ in 0..159 {
+            budget2.observe_token(b"word", false);
+        }
+        assert_eq!(budget2.next_token().unwrap(), None);
+        budget2.observe_token(b"word", false);
+        assert_eq!(
+            budget2.next_token().unwrap(),
+            tokenizer.token_to_id("</think>")
+        );
+    }
+
+    #[test]
+    fn force_close_now_closes_immediately_with_or_without_prior_limit() {
+        let tokenizer = Arc::new(native_tag_tokenizer(&["<think>", "</think>"]));
+        // Case 1: no prior limit configured -> lazily attaches tokenizer and closes immediately.
+        let mut budget = think_budget();
+        for _ in 0..10 {
+            budget.observe_token(b"loop", false);
+        }
+        assert!(budget.force_close_now(Some(tokenizer.clone())));
+        assert_eq!(
+            budget.next_token().unwrap(),
+            tokenizer.token_to_id("</think>")
+        );
+
+        // Case 2: high limit configured (4096) -> overrides soft grace & closes immediately at token 50.
+        let mut budget2 = think_budget();
+        budget2.set_limit(4096, tokenizer.clone()).unwrap();
+        for _ in 0..50 {
+            budget2.observe_token(b"loop", false);
+        }
+        assert_eq!(budget2.next_token().unwrap(), None);
+        assert!(budget2.force_close_now(None));
+        assert_eq!(
+            budget2.next_token().unwrap(),
+            tokenizer.token_to_id("</think>")
+        );
     }
 }

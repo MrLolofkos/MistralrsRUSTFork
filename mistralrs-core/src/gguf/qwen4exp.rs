@@ -208,6 +208,111 @@ fn build_qwen4exp_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
     Ok(bindings)
 }
 
+/// Native `mtp.*` bindings for a standalone Qwen4-Exp MTP sidecar GGUF (e.g. `mtp-*-Q8_0.gguf`
+/// containing `blk.40.nextn.*` + `blk.40.*`). Deliberately omits duplicate `token_embd.weight` /
+/// `output.weight` so the sidecar shares the main model's embeddings and `lm_head` at 0 extra VRAM.
+pub(crate) fn build_qwen4exp_mtp_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
+    let inventory = TensorInventory::from_archive(archive);
+    let mut bindings = GgufBindingMap::new();
+
+    // Auto-detect the MTP block index (e.g. `blk.40` in a 40-layer Qwen4-35B checkpoint).
+    let mtp_prefix = archive
+        .tensors()
+        .keys()
+        .find_map(|name| name.strip_suffix(".nextn.eh_proj.weight"))
+        .context("MTP GGUF is missing `blk.<N>.nextn.eh_proj.weight`")?
+        .to_string();
+
+    let hidden = metadata_usize(archive, &format!("{ARCHITECTURE}.embedding_length"))?;
+
+    // Pre-FC shifted GemmaRmsNorms (`1 + w` stored in GGUF -> subtract 1 for GemmaRmsNorm).
+    bind_shifted_norm(
+        &inventory,
+        &mut bindings,
+        "mtp.pre_fc_norm_embedding.weight".to_string(),
+        format!("{mtp_prefix}.nextn.enorm.weight"),
+    );
+    bind_shifted_norm(
+        &inventory,
+        &mut bindings,
+        "mtp.pre_fc_norm_hidden.weight".to_string(),
+        format!("{mtp_prefix}.nextn.hnorm.weight"),
+    );
+
+    // Split fused `eh_proj.weight` ([hidden, 2*hidden]) along dim 1 into `fc_embedding` + `fc_hidden`.
+    let eh_proj = format!("{mtp_prefix}.nextn.eh_proj.weight");
+    let eh_cols = *inventory
+        .shape(&eh_proj)?
+        .get(1)
+        .context("MTP `eh_proj.weight` must be rank 2")?;
+    bind_slices(
+        &mut bindings,
+        &eh_proj,
+        1,
+        eh_cols,
+        [
+            ("mtp.fc_embedding.weight".to_string(), hidden),
+            ("mtp.fc_hidden.weight".to_string(), hidden),
+        ],
+    )?;
+
+    // MTP final hyper-connection mixer.
+    let mixer = "mtp.hyper_connection_mixer";
+    bind_shifted_norm(
+        &inventory,
+        &mut bindings,
+        format!("{mixer}.hc_norm.weight"),
+        format!("{mtp_prefix}.nextn.hc_head_norm.weight"),
+    );
+    bind(
+        &inventory,
+        &mut bindings,
+        format!("{mixer}.input_mix_weight_down.weight"),
+        format!("{mtp_prefix}.nextn.hc_head_down.weight"),
+    );
+    bind(
+        &inventory,
+        &mut bindings,
+        format!("{mixer}.input_mix_weight_up.weight"),
+        format!("{mtp_prefix}.nextn.hc_head_up.weight"),
+    );
+
+    // Single MTP QSA + MoE layer mapped to `mtp.layers.0.*`.
+    let native = "mtp.layers.0";
+    for (target, role) in LAYER_TENSORS {
+        bind(
+            &inventory,
+            &mut bindings,
+            format!("{native}.{target}"),
+            format!("{mtp_prefix}.{role}"),
+        );
+    }
+    for (target, role) in SHIFTED_NORMS {
+        bind_shifted_norm(
+            &inventory,
+            &mut bindings,
+            format!("{native}.{target}"),
+            format!("{mtp_prefix}.{role}"),
+        );
+    }
+    let q = format!("{mtp_prefix}.indexer.q_proj.weight");
+    let k = format!("{mtp_prefix}.indexer.k_proj.weight");
+    if inventory.contains(&q) && inventory.contains(&k) {
+        bindings.insert(
+            format!("{native}.self_attn.indexer.index_qk_proj.weight"),
+            GgufTensorBinding::concat(
+                vec![GgufTensorBinding::tensor(q), GgufTensorBinding::tensor(k)],
+                0,
+            ),
+        );
+    }
+    bind_merged_projections(archive, &inventory, native, &mtp_prefix, &mut bindings)?;
+    bind_experts(&inventory, native, &mtp_prefix, &mut bindings);
+    bind_shared_expert(&inventory, native, &mtp_prefix, &mut bindings)?;
+
+    Ok(bindings)
+}
+
 fn bind_merged_projections(
     archive: &GgufArchive,
     inventory: &TensorInventory,

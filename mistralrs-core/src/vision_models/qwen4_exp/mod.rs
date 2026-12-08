@@ -12,7 +12,37 @@ use std::{
 
 /// Default prefill chunk size for non-paged (Windows) execution when `--max-prefill-chunk-tokens`
 /// is propagated from the server builder or overridden via `MISTRALRS_PREFILL_CHUNK_TOKENS`.
-static UNPAGED_PREFILL_CHUNK_TOKENS: AtomicUsize = AtomicUsize::new(512);
+static UNPAGED_PREFILL_CHUNK_TOKENS: AtomicUsize = AtomicUsize::new(2048);
+
+pub(crate) const PREFILL_CANCELED_MARKER: &str = "__MISTRALRS_PREFILL_CANCELED__";
+
+std::thread_local! {
+    static PREFILL_CANCEL_CHECK: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> =
+        std::cell::RefCell::new(None);
+}
+
+pub(crate) struct PrefillCancelGuard;
+
+impl PrefillCancelGuard {
+    pub(crate) fn install(check: impl Fn() -> bool + 'static) -> Self {
+        PREFILL_CANCEL_CHECK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(check));
+        });
+        Self
+    }
+}
+
+impl Drop for PrefillCancelGuard {
+    fn drop(&mut self) {
+        PREFILL_CANCEL_CHECK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+fn is_prefill_canceled() -> bool {
+    PREFILL_CANCEL_CHECK.with(|slot| slot.borrow().as_ref().is_some_and(|check| check()))
+}
 
 /// Configure the unpaged prefill chunk size for Qwen4-Exp (used on Windows / non-paged schedulers
 /// where `--max-prefill-chunk-tokens` would otherwise be dropped by `DefaultScheduler`).
@@ -310,6 +340,7 @@ impl Qwen4ExpModel {
         // for single-sequence text prefill so 16K-256K prompts never blow up peak activation VRAM
         // or allocate O(N^2) causal masks.
         let chunk_limit = unpaged_prefill_chunk_tokens();
+        let mtp_active = self.mtp_n_predict.load(Ordering::Relaxed) > 0 && self.text.mtp.is_some();
         let can_chunk_unpaged_prefill = !ctx.is_paged()
             && self.text.device.is_cuda()
             && chunk_limit > 0
@@ -320,15 +351,29 @@ impl Qwen4ExpModel {
             && packed_layout.is_none()
             && rope_img_grid_thw.is_none()
             && rope_vid_grid_thw.is_none()
-            && self.mtp_n_predict.load(Ordering::Relaxed) == 0
             && ctx
                 .recurrent_metadata()
                 .is_some_and(|m| m.batch_kind() == crate::pipeline::RecurrentBatchKind::Prefill)
             && ctx.context_lens() == [(seq_len - 1, 1)];
         if can_chunk_unpaged_prefill {
             let base_offset = seqlen_offsets.first().copied().unwrap_or(0);
+            let all_prompt_toks = if mtp_active {
+                Some(
+                    input_ids
+                        .flatten_all()?
+                        .to_dtype(candle_core::DType::U32)?
+                        .to_vec1::<u32>()?,
+                )
+            } else {
+                None
+            };
             let mut start = 0usize;
             while start < seq_len {
+                if is_prefill_canceled() {
+                    return Err(candle_core::Error::Msg(
+                        PREFILL_CANCELED_MARKER.to_string(),
+                    ));
+                }
                 let len = (seq_len - start).min(chunk_limit);
                 let is_last = start + len == seq_len;
                 let chunk_offset = base_offset + start;
@@ -368,6 +413,20 @@ impl Qwen4ExpModel {
                     &chunk_offsets,
                     logits_mode,
                 )?;
+                if let Some(all_toks) = &all_prompt_toks {
+                    if let Some(cap) = self.text.last_full_capture() {
+                        self.mtp_proposer.prefill_contiguous_chunk(
+                            self,
+                            usize::MAX,
+                            &all_toks[start..start + len],
+                            all_toks.get(start + len).copied(),
+                            &cap.hidden,
+                            &cap.positions,
+                            chunk_offset,
+                            is_last,
+                        )?;
+                    }
+                }
                 if is_last {
                     return Ok(out);
                 }
@@ -585,8 +644,39 @@ impl Qwen4ExpModel {
             }
         };
 
-        self.text
-            .forward_embeds(input_embeds, input_ids, &attention_mask, &position_ids, ctx)
+        let out = self.text.forward_embeds(
+            input_embeds,
+            input_ids,
+            &attention_mask,
+            &position_ids,
+            ctx,
+        )?;
+        if mtp_active
+            && !ctx.is_paged()
+            && batch_sz == 1
+            && ctx
+                .recurrent_metadata()
+                .is_some_and(|m| m.batch_kind() == crate::pipeline::RecurrentBatchKind::Prefill)
+        {
+            if let Some(cap) = self.text.last_full_capture() {
+                let toks = input_ids
+                    .flatten_all()?
+                    .to_dtype(candle_core::DType::U32)?
+                    .to_vec1::<u32>()?;
+                let base_offset = seqlen_offsets.first().copied().unwrap_or(0);
+                self.mtp_proposer.prefill_contiguous_chunk(
+                    self,
+                    usize::MAX,
+                    &toks,
+                    None,
+                    &cap.hidden,
+                    &cap.positions,
+                    base_offset,
+                    true,
+                )?;
+            }
+        }
+        Ok(out)
     }
 }
 

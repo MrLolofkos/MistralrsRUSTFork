@@ -16,13 +16,19 @@ use crate::sequence::{Sequence, SequenceRecognizer, SequenceState};
 use super::proposer::SpeculativeTokens;
 use super::proposer::{SparseSpeculativeProbs, SpeculativeProposalDistribution};
 
+fn has_blocking_tool_call_state(seq: &Sequence) -> bool {
+    seq.tool_call_state
+        .as_ref()
+        .is_some_and(|state| state.required_tool_call_unsatisfied())
+}
+
 pub(crate) fn can_greedy_device_verify(seq: &Sequence) -> bool {
     #[cfg(feature = "cuda")]
     {
         !seq.return_logprobs()
             && !seq.sampling_logprob_required()
             && matches!(seq.recognizer, SequenceRecognizer::None)
-            && seq.tool_call_state.is_none()
+            && !has_blocking_tool_call_state(seq)
             && seq
                 .sampler()
                 .cuda_batch_sampling_plan(false)
@@ -830,6 +836,11 @@ impl VerificationSampler {
         positions: usize,
     ) -> Result<Self> {
         validate_device_verification(device.as_ref(), positions)?;
+        if !matches!(seq.recognizer, SequenceRecognizer::None)
+            || has_blocking_tool_call_state(seq)
+        {
+            return Ok(Self::Regular);
+        }
         let stochastic_allowed = stochastic_verification_allowed_for_sequence(seq);
         Ok(match device {
             Some(DeviceVerification::TargetTokens(tokens)) => Self::TargetTokens(tokens),
@@ -867,6 +878,14 @@ impl VerificationSampler {
         context: &VerificationSamplingContext<'_>,
     ) -> Result<(Logprobs, bool)> {
         let draft = context.proposal.get(idx).copied();
+        if !matches!(self, Self::Regular)
+            && (!matches!(seq.recognizer, SequenceRecognizer::None)
+                || has_blocking_tool_call_state(seq))
+        {
+            // Mid-draft `<tool_call>` activated grammar on an earlier accepted draft token:
+            // immediately hand remaining positions in this batch to `sample_sequence` + llguidance!
+            *self = Self::Regular;
+        }
         if !matches!(self, Self::Regular) {
             if let Some(forced) = seq.next_reasoning_token()? {
                 let accepted = draft == Some(forced.token);
@@ -1071,7 +1090,7 @@ pub(crate) fn stochastic_verification_allowed_for_sequence(seq: &Sequence) -> bo
     stochastic_verification_allowed(
         seq.sampler().is_argmax(),
         !matches!(seq.recognizer, SequenceRecognizer::None),
-        seq.tool_call_state.is_some(),
+        has_blocking_tool_call_state(seq),
     )
 }
 

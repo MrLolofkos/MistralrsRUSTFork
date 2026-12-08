@@ -101,6 +101,91 @@ impl CacheElement {
             .min()
             .unwrap_or(0)
     }
+
+    /// Approximate private RAM/VRAM bytes retained by this prefix entry (KV tensors + recurrent state).
+    fn approx_bytes(&self) -> usize {
+        let kv_bytes: usize = self
+            .cache
+            .iter()
+            .flatten()
+            .map(|layer| match layer {
+                KvCache::Normal { k, v } => {
+                    let kb = k
+                        .all_data
+                        .as_ref()
+                        .map_or(0, |t| t.elem_count() * t.dtype().size_in_bytes());
+                    let vb = v
+                        .all_data
+                        .as_ref()
+                        .map_or(0, |t| t.elem_count() * t.dtype().size_in_bytes());
+                    kb.saturating_add(vb)
+                }
+                _ => 0,
+            })
+            .sum();
+        let rec_bytes: usize = self
+            .recurrent_snapshots
+            .as_ref()
+            .map_or(0, |st| {
+                st.snapshots
+                    .iter()
+                    .map(|snap| {
+                        snap.conv_state.elem_count() * snap.conv_state.dtype().size_in_bytes()
+                            + snap.recurrent_state.elem_count()
+                                * snap.recurrent_state.dtype().size_in_bytes()
+                    })
+                    .sum()
+            });
+        kv_bytes.saturating_add(rec_bytes)
+    }
+}
+
+fn prefix_cache_max_ram_bytes() -> usize {
+    static MAX_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_BYTES.get_or_init(|| {
+        std::env::var("MISTRALRS_PREFIX_CACHE_MAX_RAM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|mb| mb.saturating_mul(1024 * 1024))
+            .unwrap_or(1536 * 1024 * 1024)
+    })
+}
+
+fn compact_kv_to_owned_cpu(sc: &mut crate::kv_cache::SingleCache) {
+    let Some(t) = sc.all_data.as_ref() else {
+        return;
+    };
+    let live_len = sc.current_seq_len;
+    if live_len == 0 {
+        sc.all_data = None;
+        return;
+    }
+    let dim_len = t.dim(sc.dim).unwrap_or(sc.capacity_seq_len);
+    // Align to 4 (QSA compress_ratio) so restored caches always satisfy QSA alignment invariants,
+    // while trimming unused geometric capacity (e.g. 65536 -> 34000 saves ~50% host RAM!).
+    let compact_len = live_len.next_multiple_of(4).min(dim_len).max(live_len.min(dim_len));
+    let narrowed = if compact_len < dim_len {
+        match t.narrow(sc.dim, 0, compact_len).and_then(|x| x.contiguous()) {
+            Ok(x) => x,
+            Err(_) => t.clone(),
+        }
+    } else {
+        t.clone()
+    };
+    let owned_cpu = if !narrowed.device().is_cpu() {
+        narrowed.to_device(&candle_core::Device::Cpu).ok()
+    } else if compact_len < dim_len {
+        // `contiguous()` already allocated a fresh owned CPU buffer when narrowing trimmed tail capacity.
+        Some(narrowed)
+    } else {
+        // Always copy into an owned immutable CPU tensor so live `SingleCache::append` (`slice_set`)
+        // can NEVER mutate a cached prefix entry in place!
+        narrowed.copy().ok()
+    };
+    if let Some(cpu_t) = owned_cpu {
+        sc.capacity_seq_len = cpu_t.dim(sc.dim).unwrap_or(compact_len);
+        sc.all_data = Some(cpu_t);
+    }
 }
 
 fn clamp_normal_prefix_len(prefix_len: usize, features: &[MultiModalFeature]) -> usize {
@@ -412,6 +497,17 @@ impl PrefixCacheManagerV2 {
         recurrent_snapshots: Option<Vec<RecurrentStateSnapshot>>,
         unpaged_aux: Option<Arc<dyn Any + Send + Sync>>,
     ) {
+        let prefix_len = seq.get_all_toks().len();
+        self.add_sequence_prefix_with_aux(seq, prefix_len, recurrent_snapshots, unpaged_aux);
+    }
+
+    pub fn add_sequence_prefix_with_aux(
+        &mut self,
+        seq: &mut Sequence,
+        prefix_len: usize,
+        recurrent_snapshots: Option<Vec<RecurrentStateSnapshot>>,
+        unpaged_aux: Option<Arc<dyn Any + Send + Sync>>,
+    ) {
         // Do not cache if prefix caching disabled
         if self.no_prefix_cache {
             return;
@@ -420,29 +516,21 @@ impl PrefixCacheManagerV2 {
         // For paged attention, prefix caching is handled by the KVCacheManager.
         // PrefixCacheManagerV2 only handles non-paged attention caching.
         if !self.has_paged_attention {
-            let new_toks = Tokens(seq.get_all_toks().to_vec());
+            let all_toks = seq.get_all_toks();
+            if prefix_len == 0 || prefix_len > all_toks.len() {
+                return;
+            }
+            let new_toks = Tokens(all_toks[..prefix_len].to_vec());
 
             let mut cache = seq.normal_cache().to_vec();
             if recurrent_snapshots.is_some() {
-                // Offload hybrid KV tensors to Host CPU RAM so cached prefix turns consume 0 MiB
-                // of Dedicated VRAM (prevents WDDM spill when `--prefix-cache-n > 1` and unlocks
-                // extra VRAM for Tier-1 Hot MoE Experts; restored to CUDA on hit if <= GPU limit).
+                // Compact & offload hybrid KV tensors to immutable owned Host CPU RAM so cached
+                // prefix turns consume 0 MiB Dedicated VRAM, never retain unused geometric capacity
+                // (e.g. 65536-slot padding), and cannot be mutated in place by live decode appends.
                 for layer in cache.iter_mut().flatten() {
                     if let KvCache::Normal { k, v } = layer {
-                        if let Some(t) = k.all_data.as_ref() {
-                            if !t.device().is_cpu() {
-                                if let Ok(cpu_t) = t.to_device(&candle_core::Device::Cpu) {
-                                    k.all_data = Some(cpu_t);
-                                }
-                            }
-                        }
-                        if let Some(t) = v.all_data.as_ref() {
-                            if !t.device().is_cpu() {
-                                if let Ok(cpu_t) = t.to_device(&candle_core::Device::Cpu) {
-                                    v.all_data = Some(cpu_t);
-                                }
-                            }
-                        }
+                        compact_kv_to_owned_cpu(k);
+                        compact_kv_to_owned_cpu(v);
                     }
                 }
             }
@@ -491,13 +579,15 @@ impl PrefixCacheManagerV2 {
         }
     }
 
-    /// Evict the caches. This will evict the oldest entries so at most `n_on_device` sequences
-    /// remain cached (counting both GPU and host-spilled CPU KV caches to prevent RAM leaks).
+    /// Evict the caches. Evicts oldest (LRU) entries so at most `n_on_device` sequences remain
+    /// cached AND total retained hybrid prefix-cache bytes stay within `MISTRALRS_PREFIX_CACHE_MAX_RAM_MB`
+    /// (default 1536 MiB), preventing Windows Commit Limit OOM and desktop app crashes at 32K-256K!
     pub fn evict_caches(&mut self) -> Result<usize> {
         if self.no_prefix_cache {
             return Ok(0);
         }
-        let mut n_retained = 0;
+        let mut n_retained = 0usize;
+        let mut total_bytes = 0usize;
         for cache in self.caches.values() {
             let has_data = cache
                 .cache
@@ -505,12 +595,19 @@ impl PrefixCacheManagerV2 {
                 .any(|x| x.as_ref().is_some_and(|kv| kv.k().ok().flatten().is_some()));
             if has_data {
                 n_retained += 1;
+                total_bytes = total_bytes.saturating_add(cache.approx_bytes());
             }
         }
-        let mut n_evicted = 0;
-        // Intentionally evict the first ones first, as they are the oldest
+        let max_ram_bytes = prefix_cache_max_ram_bytes();
+        let mut n_evicted = 0usize;
+        let mut ram_evicted_bytes = 0usize;
+        // Evict oldest (front of IndexMap) first while over slot count OR over RAM byte budget.
+        // Always retain at least 1 active entry so the current turn never loses its cache.
         for cache in self.caches.values_mut() {
-            if n_retained - n_evicted <= self.n_on_device {
+            let remaining = n_retained.saturating_sub(n_evicted);
+            let over_count = remaining > self.n_on_device;
+            let over_ram = max_ram_bytes > 0 && remaining > 1 && total_bytes > max_ram_bytes;
+            if !over_count && !over_ram {
                 break;
             }
             let has_data = cache
@@ -518,13 +615,29 @@ impl PrefixCacheManagerV2 {
                 .iter()
                 .any(|x| x.as_ref().is_some_and(|kv| kv.k().ok().flatten().is_some()));
             if has_data {
+                let entry_bytes = cache.approx_bytes();
                 cache.cache.clear();
+                cache.recurrent_snapshots = None;
+                cache.unpaged_aux = None;
+                total_bytes = total_bytes.saturating_sub(entry_bytes);
+                if over_ram && !over_count {
+                    ram_evicted_bytes = ram_evicted_bytes.saturating_add(entry_bytes);
+                }
                 n_evicted += 1;
             }
         }
 
         self.caches.retain(|_tokens, cache| !cache.cache.is_empty());
 
+        if ram_evicted_bytes > 0 {
+            info!(
+                evicted_mib = ram_evicted_bytes >> 20,
+                retained_mib = total_bytes >> 20,
+                budget_mib = max_ram_bytes >> 20,
+                entries = self.caches.len(),
+                "PrefixCache RAM guard evicted stale entries to protect host commit budget"
+            );
+        }
         if n_evicted > 0 {
             metrics::counter!("mistralrs_prefix_cache_evictions_total").increment(n_evicted as u64);
         }
@@ -795,8 +908,8 @@ impl PrefixCacheManagerV2 {
 
         let toks = Tokens(toks.to_vec());
 
-        let mut best_match: Option<(usize, &CacheElement)> = None;
-        for (k, v) in &self.caches {
+        let mut best_match: Option<(usize, usize)> = None;
+        for (idx, (k, v)) in self.caches.iter().enumerate() {
             if k.adapter_generation != adapter_generation {
                 continue;
             }
@@ -894,17 +1007,26 @@ impl PrefixCacheManagerV2 {
             }
 
             if best_match.as_ref().is_none_or(|(len, _)| match_len > *len) {
-                best_match = Some((match_len, v));
+                best_match = Some((match_len, idx));
             }
         }
 
-        if let Some((match_len, cache_element)) = best_match {
+        if let Some((match_len, best_idx)) = best_match {
             let new_toks = toks.0[match_len..].to_vec();
             if new_toks.is_empty() {
                 return Ok(None);
             }
 
-            let mut cache = cache_element.clone();
+            // True LRU: promote the matched prefix entry to MRU (back of IndexMap) so shared
+            // system+tools checkpoints are never evicted across multi-turn sessions.
+            let cache_element = if let Some((k, v)) = self.caches.shift_remove_index(best_idx) {
+                let cloned = v.clone();
+                self.caches.insert(k, v);
+                cloned
+            } else {
+                return Ok(None);
+            };
+            let mut cache = cache_element;
             let images_to_keep = if let Some(input_hashes) = image_hashes {
                 input_hashes.len().saturating_sub(fully_cached_item_count(
                     match_len,

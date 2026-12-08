@@ -70,6 +70,7 @@ use gptq::gptq_linear;
 pub use gguf::direct_io::{DirectIoBuffer, DirectIoRequest, DirectNvmeReader};
 pub use gguf::moe_engine::{
     ExpertBacking, LayerExpertSource, MoeEngineConfig, MoeEngineStats, MoeTieredEngine,
+    MtpQ8MoeEngine,
 };
 pub use lfm3_conv::lfm3_causal_conv1d;
 use regex::Regex;

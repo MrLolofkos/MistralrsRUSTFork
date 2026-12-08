@@ -843,7 +843,24 @@ impl MistralRsForServerBuilder {
         )?;
         info!("Model loaded.");
 
-        if let Some(mtp_config) = self.mtp_config.clone() {
+        let env_mtp_config = if self.mtp_config.is_none() {
+            std::env::var("MISTRALRS_MTP_GGUF")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(|_| {
+                    let n = std::env::var("MISTRALRS_MTP_N_PREDICT")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .filter(|&n| n >= 1)
+                        .unwrap_or(3)
+                        .min(8);
+                    mistralrs_core::MtpConfig::builtin(Some(n))
+                })
+        } else {
+            None
+        };
+        if let Some(mtp_config) = self.mtp_config.clone().or(env_mtp_config) {
             pipeline.lock().await.attach_speculative_with_runtime(
                 mistralrs_core::SpeculativeConfig::Mtp(mtp_config.with_draft_lm_head_isq(isq)),
                 mtp_runtime,
@@ -1058,7 +1075,24 @@ impl MistralRsForServerBuilder {
             isq,
             first_cache_config.clone(),
         )?;
-        if let Some(mtp_config) = self.mtp_config.clone() {
+        let env_mtp_config = if self.mtp_config.is_none() {
+            std::env::var("MISTRALRS_MTP_GGUF")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(|_| {
+                    let n = std::env::var("MISTRALRS_MTP_N_PREDICT")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .filter(|&n| n >= 1)
+                        .unwrap_or(3)
+                        .min(8);
+                    mistralrs_core::MtpConfig::builtin(Some(n))
+                })
+        } else {
+            None
+        };
+        if let Some(mtp_config) = self.mtp_config.clone().or(env_mtp_config) {
             pipeline.lock().await.attach_speculative_with_runtime(
                 mistralrs_core::SpeculativeConfig::Mtp(mtp_config.with_draft_lm_head_isq(isq)),
                 mtp_runtime,

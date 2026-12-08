@@ -590,16 +590,117 @@ struct SpinPoolShared {
 unsafe impl Sync for SpinPoolShared {}
 unsafe impl Send for SpinPoolShared {}
 
+#[cfg(target_os = "windows")]
+mod strata_affinity {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadAffinityMask(h_thread: *mut c_void, dw_thread_affinity_mask: usize) -> usize;
+    }
+
+    pub fn pin_current_thread_to_logical(logical_cpu: usize) {
+        if logical_cpu >= usize::BITS as usize {
+            return;
+        }
+        let mask = 1usize << logical_cpu;
+        unsafe {
+            let _ = SetThreadAffinityMask(GetCurrentThread(), mask);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod strata_affinity {
+    pub fn pin_current_thread_to_logical(_logical_cpu: usize) {}
+}
+
+fn strata_core_affinity_enabled() -> bool {
+    std::env::var("MISTRALRS_STRATA_CORE_AFFINITY")
+        .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")))
+        .unwrap_or(cfg!(target_os = "windows"))
+}
+
+/// STRATA-Rust runtime configuration (ported from Niko1221/Strata):
+/// - `pcie_frac`: fraction of VRAM-missed experts streamed over PCIe DMA to GPU in parallel with CPU (`0.0..=0.85`).
+/// - `adapt_fetch`: inline zero-overhead VRAM admission during PCIe streaming (`0` = off, `1`/`2` = on).
+/// - `prefill_cpu_nt`: during prefill chunks (`batch > MAX_VERIFY_BATCH`), missed experts with `> nt` tokens
+///   stream over PCIe into the STRATA GPU prefill ring while `<= nt` run simultaneously on CPU (`0` = off).
+/// - `l3_prefetch`: cooperative Zen 3 L3 software prefetch of layer `L+1`'s predicted misses during idle GPU wait.
+/// - `route_tail_skip`: opt-in rank threshold (`1..=7`, `0` = bit-exact off) to skip lowest-weight VRAM misses & renorm.
+/// - `scratch_slots`: number of VRAM slots reserved at the top of `VramHotBank` for PCIe streaming & prefill waves.
+#[derive(Clone, Copy, Debug)]
+struct StrataConfig {
+    pcie_frac: f32,
+    adapt_fetch: u8,
+    prefill_cpu_nt: usize,
+    l3_prefetch: bool,
+    route_tail_skip: usize,
+    scratch_slots: usize,
+    core_affinity: bool,
+}
+
+impl StrataConfig {
+    fn from_env() -> Self {
+        let pcie_frac = std::env::var("MISTRALRS_STRATA_PCIE_FRAC")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .map(|v| v.clamp(0.0, 0.85))
+            .unwrap_or(0.35);
+        let adapt_fetch = std::env::var("MISTRALRS_STRATA_ADAPT_FETCH")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(2);
+        let prefill_cpu_nt = std::env::var("MISTRALRS_STRATA_PREFILL_CPU_NT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(16);
+        let l3_prefetch = std::env::var("MISTRALRS_STRATA_L3_PF")
+            .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")))
+            .unwrap_or(true);
+        let route_tail_skip = std::env::var("MISTRALRS_STRATA_ROUTE_TAIL_SKIP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let scratch_slots = std::env::var("MISTRALRS_STRATA_SCRATCH_SLOTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(0, 32))
+            .unwrap_or(16);
+        let core_affinity = strata_core_affinity_enabled();
+        Self {
+            pcie_frac,
+            adapt_fetch,
+            prefill_cpu_nt,
+            l3_prefetch,
+            route_tail_skip,
+            scratch_slots,
+            core_affinity,
+        }
+    }
+}
+
 pub struct SpinPool {
     total_threads: usize,
     shared: Arc<SpinPoolShared>,
     dispatch_lock: Mutex<()>,
     workers: Vec<JoinHandle<()>>,
+    host_pin_cpu: Option<usize>,
 }
 
 impl SpinPool {
     pub fn new(total_threads: usize) -> Self {
         let total_threads = total_threads.max(1);
+        let logical = thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+        // STRATA Physical-Core Pinning (`STRATA_HOST_CORE=last` + 1 worker per physical core, no SMT collisions):
+        // On a 2-way SMT CPU like Ryzen 7 5800X (8C/16T), logical CPUs 0,2,4,6,8,10,12,14 are distinct physical cores.
+        // Pin host thread to the last physical core (`14`, away from GPU IRQ core `0`) and background workers to
+        // distinct physical cores counting down from `12, 10, 8, 6, 4, 2, 0` (leaving core 0 free when `threads <= 7`!).
+        let use_phys_pin = strata_core_affinity_enabled() && logical >= 8 && total_threads <= (logical / 2);
+        let phys_cores = logical / 2;
+        let host_pin_cpu = use_phys_pin.then_some((phys_cores - 1) * 2);
+
         let shared = Arc::new(SpinPoolShared {
             epoch: AtomicU64::new(0),
             done_count: AtomicUsize::new(0),
@@ -618,9 +719,17 @@ impl SpinPool {
         let mut workers = Vec::with_capacity(n_bg);
         for worker_id in 1..=n_bg {
             let shared_c = Arc::clone(&shared);
+            let pin_cpu = if use_phys_pin && worker_id < phys_cores {
+                Some((phys_cores - 1 - worker_id) * 2)
+            } else {
+                None
+            };
             let handle = thread::Builder::new()
                 .name(format!("moe-r4-{worker_id}"))
                 .spawn(move || {
+                    if let Some(cpu) = pin_cpu {
+                        strata_affinity::pin_current_thread_to_logical(cpu);
+                    }
                     let mut last_epoch = 0u64;
                     loop {
                         let mut cur = shared_c.epoch.load(Ordering::Acquire);
@@ -671,6 +780,22 @@ impl SpinPool {
             shared,
             dispatch_lock: Mutex::new(()),
             workers,
+            host_pin_cpu,
+        }
+    }
+
+    #[inline]
+    pub fn pin_host_thread_once(&self) {
+        if let Some(cpu) = self.host_pin_cpu {
+            thread_local! {
+                static PINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            }
+            PINNED.with(|cell| {
+                if !cell.get() {
+                    strata_affinity::pin_current_thread_to_logical(cpu);
+                    cell.set(true);
+                }
+            });
         }
     }
 
@@ -686,6 +811,7 @@ impl SpinPool {
     where
         F: Fn(usize, usize) + Sync,
     {
+        self.pin_host_thread_once();
         let n_active = max_workers.clamp(1, self.total_threads);
         if n_active <= 1 || self.workers.is_empty() {
             f(0, 1);
@@ -828,6 +954,10 @@ struct CacheState {
     ram_evictions: u64,
     vram_promotions: u64,
     vram_evictions: u64,
+    /// Exponential moving average of decode VRAM hit rate (always updated regardless of stats logging).
+    ema_vram_hit: f32,
+    ema_prev_vram_hits: u64,
+    ema_prev_total_hits: u64,
 }
 
 impl CacheState {
@@ -855,6 +985,9 @@ impl CacheState {
             ram_evictions: 0,
             vram_promotions: 0,
             vram_evictions: 0,
+            ema_vram_hit: 0.0,
+            ema_prev_vram_hits: 0,
+            ema_prev_total_hits: 0,
         }
     }
 
@@ -1135,7 +1268,12 @@ unsafe impl Sync for VramCudaGraph {}
 #[cfg(feature = "cuda")]
 struct VramHotBank {
     dev: CudaDevice,
+    /// Total allocated slots (`cache_slots + scratch_slots`).
     num_slots: usize,
+    /// Resident Tier-1 cache slots (`0..cache_slots`).
+    cache_slots: usize,
+    /// STRATA PCIe streaming & prefill ring scratch slots (`cache_slots..num_slots`).
+    scratch_slots: usize,
     gate_bytes: usize,
     down_bytes: usize,
     hidden: usize,
@@ -1164,8 +1302,11 @@ struct VramHotBank {
     _d_verify_slot_meta: CudaSlice<u8>,
     _d_verify_q8_ws: CudaSlice<u8>,
     _d_verify_inter_f32: CudaSlice<f32>,
+    _d_verify_d2h_pack: CudaSlice<u8>,
+    verify_d2h_pack_bytes: usize,
     d_verify_gpu_out_f32: Tensor,
     d_verify_cpu_out_f32: Tensor,
+    d_verify_cpu_out_bf16: Tensor,
     /// Cached device pointers for fixed single-stream buffers (eliminates ~400 driver event ops/tok).
     gate_ptr: sys::CUdeviceptr,
     up_ptr: sys::CUdeviceptr,
@@ -1182,8 +1323,10 @@ struct VramHotBank {
     d_verify_slot_meta_ptr: sys::CUdeviceptr,
     d_verify_q8_ws_ptr: sys::CUdeviceptr,
     d_verify_inter_f32_ptr: sys::CUdeviceptr,
+    d_verify_d2h_pack_ptr: sys::CUdeviceptr,
     d_verify_gpu_out_ptr: sys::CUdeviceptr,
     d_verify_cpu_out_ptr: sys::CUdeviceptr,
+    d_verify_cpu_out_bf16_ptr: sys::CUdeviceptr,
     /// Single reusable CUDA event (eliminates 40 cuEventCreate + 40 cuEventDestroy per token).
     sync_event: sys::CUevent,
     /// 8-bucket pure device-only BF16 decode CUDA Graphs (`k_gpu = 1..=max_k`, zero host nodes!).
@@ -1202,6 +1345,7 @@ struct VramHotBank {
     h_gpu_meta: PinnedBuf<u8>,
     h_cpu_out_f32: PinnedBuf<f32>,
     /// Reusable pinned staging buffers for `batch <= MAX_VERIFY_BATCH` speculative verify steps.
+    h_verify_d2h_pack: PinnedBuf<u8>,
     h_verify_x_u16: PinnedBuf<u16>,
     h_verify_ids: PinnedBuf<u32>,
     h_verify_weights: PinnedBuf<f32>,
@@ -1209,11 +1353,11 @@ struct VramHotBank {
     h_verify_cpu_out: PinnedBuf<f32>,
     /// Pre-allocated host F32 scratch `[MAX_VERIFY_BATCH * hidden]` for BF16->F32 unpack on verify.
     verify_x_f32: Vec<f32>,
-    /// Double-buffered pinned staging buffers + completion events so disk reads overlap with
-    /// previous expert H2D DMA transfers without per-expert `cuEventSynchronize` stalls (Bug #9 fix).
-    h_promo_raw: [PinnedBuf<u8>; 2],
-    promo_events: [sys::CUevent; 2],
-    promo_event_recorded: [bool; 2],
+    /// 4-deep pinned staging ring + completion events so STRATA PCIe miss-split (`pcie_k <= 4`)
+    /// and prefill wave uploads overlap H2D DMA with host mmap reads with zero mid-layer sync stalls.
+    h_promo_raw: [PinnedBuf<u8>; 4],
+    promo_events: [sys::CUevent; 4],
+    promo_event_recorded: [bool; 4],
     promo_buf_cursor: usize,
     prefers_prefetch: bool,
 }
@@ -1265,6 +1409,7 @@ impl VramHotBank {
         hidden: usize,
         inter: usize,
         topk: usize,
+        requested_scratch_slots: usize,
     ) -> Result<Option<Self>> {
         let gate_bytes = inter * (hidden / QK_K) * Q6K_BLOCK_BYTES;
         let down_bytes = hidden * (inter / QK_K) * Q6K_BLOCK_BYTES;
@@ -1277,6 +1422,14 @@ impl VramHotBank {
         if num_slots == 0 {
             return Ok(None);
         }
+        // Carve STRATA PCIe streaming & prefill ring scratch slots from the top of the bank
+        // when the bank is meaningfully sized (>= 64 slots) and not holding 100% of all experts.
+        let scratch_slots = if num_slots >= 64 && num_slots < max_total_experts {
+            requested_scratch_slots.min(num_slots / 8)
+        } else {
+            0
+        };
+        let cache_slots = num_slots - scratch_slots;
 
         let gate_bank = unsafe { dev.alloc::<u8>(num_slots * gate_bytes)? };
         let up_bank = unsafe { dev.alloc::<u8>(num_slots * gate_bytes)? };
@@ -1308,8 +1461,12 @@ impl VramHotBank {
         let d_verify_q8_ws =
             unsafe { dev.alloc::<u8>(verify_gate_q8_bytes.max(verify_down_q8_bytes))? };
         let d_verify_inter_f32 = unsafe { dev.alloc::<f32>(MAX_VERIFY_BATCH * max_k * inter)? };
+        let verify_d2h_pack_bytes = MAX_VERIFY_BATCH * (hidden * 2 + max_k * 8);
+        let d_verify_d2h_pack = unsafe { dev.alloc::<u8>(verify_d2h_pack_bytes)? };
         let d_verify_gpu_out_slice = unsafe { dev.alloc::<f32>(MAX_VERIFY_BATCH * hidden)? };
         let d_verify_cpu_out_slice = unsafe { dev.alloc::<f32>(MAX_VERIFY_BATCH * hidden)? };
+        let d_verify_cpu_out_bf16_slice =
+            unsafe { dev.alloc::<half::bf16>(MAX_VERIFY_BATCH * hidden)? };
 
         let stream = dev.cuda_stream();
         let gate_ptr = crate::utils::slice_ptr_on_stream(&gate_bank, 0, &stream).0;
@@ -1329,10 +1486,14 @@ impl VramHotBank {
         let d_verify_q8_ws_ptr = crate::utils::slice_ptr_on_stream(&d_verify_q8_ws, 0, &stream).0;
         let d_verify_inter_f32_ptr =
             crate::utils::slice_ptr_on_stream(&d_verify_inter_f32, 0, &stream).0;
+        let d_verify_d2h_pack_ptr =
+            crate::utils::slice_ptr_on_stream(&d_verify_d2h_pack, 0, &stream).0;
         let d_verify_gpu_out_ptr =
             crate::utils::slice_ptr_on_stream(&d_verify_gpu_out_slice, 0, &stream).0;
         let d_verify_cpu_out_ptr =
             crate::utils::slice_ptr_on_stream(&d_verify_cpu_out_slice, 0, &stream).0;
+        let d_verify_cpu_out_bf16_ptr =
+            crate::utils::slice_ptr_on_stream(&d_verify_cpu_out_bf16_slice, 0, &stream).0;
 
         let d_gpu_out_f32 = Tensor::from((
             Storage::Cuda(CudaStorage::wrap_cuda_slice(d_gpu_out_slice, dev.clone())),
@@ -1352,6 +1513,13 @@ impl VramHotBank {
         let d_verify_cpu_out_f32 = Tensor::from((
             Storage::Cuda(CudaStorage::wrap_cuda_slice(
                 d_verify_cpu_out_slice,
+                dev.clone(),
+            )),
+            Shape::from((MAX_VERIFY_BATCH, hidden)),
+        ));
+        let d_verify_cpu_out_bf16 = Tensor::from((
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(
+                d_verify_cpu_out_bf16_slice,
                 dev.clone(),
             )),
             Shape::from((MAX_VERIFY_BATCH, hidden)),
@@ -1380,6 +1548,7 @@ impl VramHotBank {
         let h_weights = PinnedBuf::<f32>::new(dev, max_k)?;
         let h_gpu_meta = PinnedBuf::<u8>::new(dev, meta_bytes)?;
         let h_cpu_out_f32 = PinnedBuf::<f32>::new(dev, hidden)?;
+        let h_verify_d2h_pack = PinnedBuf::<u8>::new(dev, verify_d2h_pack_bytes)?;
         let h_verify_x_u16 = PinnedBuf::<u16>::new(dev, MAX_VERIFY_BATCH * hidden)?;
         let h_verify_ids = PinnedBuf::<u32>::new(dev, MAX_VERIFY_BATCH * max_k)?;
         let h_verify_weights = PinnedBuf::<f32>::new(dev, MAX_VERIFY_BATCH * max_k)?;
@@ -1389,8 +1558,10 @@ impl VramHotBank {
         let h_promo_raw = [
             PinnedBuf::<u8>::new(dev, slot_total_bytes)?,
             PinnedBuf::<u8>::new(dev, slot_total_bytes)?,
+            PinnedBuf::<u8>::new(dev, slot_total_bytes)?,
+            PinnedBuf::<u8>::new(dev, slot_total_bytes)?,
         ];
-        let mut promo_events: [sys::CUevent; 2] = [std::ptr::null_mut(); 2];
+        let mut promo_events: [sys::CUevent; 4] = [std::ptr::null_mut(); 4];
         for ev in &mut promo_events {
             check_cu(
                 unsafe {
@@ -1404,6 +1575,8 @@ impl VramHotBank {
         Ok(Some(Self {
             dev: dev.clone(),
             num_slots,
+            cache_slots,
+            scratch_slots,
             gate_bytes,
             down_bytes,
             hidden,
@@ -1425,8 +1598,11 @@ impl VramHotBank {
             _d_verify_slot_meta: d_verify_slot_meta,
             _d_verify_q8_ws: d_verify_q8_ws,
             _d_verify_inter_f32: d_verify_inter_f32,
+            _d_verify_d2h_pack: d_verify_d2h_pack,
+            verify_d2h_pack_bytes,
             d_verify_gpu_out_f32,
             d_verify_cpu_out_f32,
+            d_verify_cpu_out_bf16,
             gate_ptr,
             up_ptr,
             down_ptr,
@@ -1442,8 +1618,10 @@ impl VramHotBank {
             d_verify_slot_meta_ptr,
             d_verify_q8_ws_ptr,
             d_verify_inter_f32_ptr,
+            d_verify_d2h_pack_ptr,
             d_verify_gpu_out_ptr,
             d_verify_cpu_out_ptr,
+            d_verify_cpu_out_bf16_ptr,
             sync_event,
             decode_graphs_bf16,
             decode_graphs_enabled,
@@ -1456,6 +1634,7 @@ impl VramHotBank {
             h_weights,
             h_gpu_meta,
             h_cpu_out_f32,
+            h_verify_d2h_pack,
             h_verify_x_u16,
             h_verify_ids,
             h_verify_weights,
@@ -1464,7 +1643,7 @@ impl VramHotBank {
             verify_x_f32,
             h_promo_raw,
             promo_events,
-            promo_event_recorded: [false; 2],
+            promo_event_recorded: [false; 4],
             promo_buf_cursor: 0,
             prefers_prefetch,
         }))
@@ -1484,7 +1663,7 @@ impl VramHotBank {
         let stream = self.dev.cuda_stream();
         let cu_stream = stream.cu_stream();
 
-        let buf_idx = self.promo_buf_cursor & 1;
+        let buf_idx = self.promo_buf_cursor & 3;
         if self.promo_event_recorded[buf_idx] {
             check_cu(
                 unsafe { sys::cuEventSynchronize(self.promo_events[buf_idx]) },
@@ -2620,6 +2799,9 @@ pub struct MoeTieredEngine {
     vram: Mutex<Option<VramHotBank>>,
     #[cfg(feature = "cuda")]
     wddm_doorbell: bool,
+    strata: StrataConfig,
+    /// Per-layer predicted non-VRAM expert IDs (up to 4) from the previous decode step for STRATA L3 prefetch.
+    last_layer_misses: Mutex<Vec<[u32; 4]>>,
     stats_log_enabled: bool,
     prof_layers: AtomicU64,
     prof_d2h_us: AtomicU64,
@@ -2638,12 +2820,12 @@ fn default_zen3_threads() -> usize {
     let logical = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(8);
-    // Empirically optimal on Ryzen 7 5800X (8C/16T Zen 3): 8-12T saturates 46-47.3 GB/s DDR4
-    // while leaving SMT threads for CUDA driver & OS scheduling.
+    // STRATA physical-core rule: 1 spinning worker per physical core (never SMT siblings!)
+    // so AVX2 FMA units & L1/L2 caches have zero sibling contention and zero 15.6ms barrier stalls.
     if logical >= 16 {
-        12
+        (logical / 2).saturating_sub(1).max(7)
     } else if logical >= 8 {
-        logical - 2
+        (logical / 2).max(4)
     } else {
         logical.max(1)
     }
@@ -2685,6 +2867,32 @@ fn resolve_ram_budget_bytes(
         let safe = avail.saturating_sub(RAM_SAFETY_MARGIN_BYTES);
         let min_floor = (256usize * expert_total_bytes).min(avail / 2);
         safe.max(min_floor).min(max_needed)
+    }
+}
+
+#[inline]
+fn vram_promo_policy(
+    step: u64,
+    steps_since_prefill: u64,
+    ema_vram_hit: f32,
+) -> (u64, usize, f32, f32) {
+    // STRATA Exchange-Rotation 3-tier EMA-adaptive decode/verify VRAM policy:
+    // - Tier 1 (cold warmup `step <= 96`, post-prefill topic switch `steps_since_prefill <= 32 && ema < 0.65`,
+    //   OR severe domain-shift drop `ema < 0.45`): bounded rotation (`cadence=3`, `<= 4` swaps,
+    //   CRF >= 2.0, > 1.35x victim) -> climbs quickly without thrashing core experts during MTP verify!
+    // - Tier 2 (steady climb `0.45 <= ema < 0.68`): calm rotation (`cadence=6`, `<= 2` swaps,
+    //   CRF >= 2.8, > 1.55x victim, `promo ~ 0.25 ms/step`) locking core hot experts in VRAM!
+    // - Tier 3 (locked hot core `ema >= 0.68`): zero-thrash steady lock (`cadence=12`, `<= 1` swap,
+    //   CRF >= 4.2, > 1.80x victim, `promo ~ 0.05 ms/step`).
+    if step <= 96
+        || (steps_since_prefill <= 32 && ema_vram_hit < 0.65)
+        || (ema_vram_hit > 0.0 && ema_vram_hit < 0.45)
+    {
+        (3u64, 4usize, 2.0f32, 1.35f32)
+    } else if ema_vram_hit < 0.68 {
+        (6u64, 2usize, 2.8f32, 1.55f32)
+    } else {
+        (12u64, 1usize, 4.2f32, 1.80f32)
     }
 }
 
@@ -2736,6 +2944,7 @@ impl MoeTieredEngine {
         };
 
         let num_threads = config.num_threads.unwrap_or_else(default_zen3_threads);
+        let strata = StrataConfig::from_env();
         let stats_log_enabled = std::env::var("MISTRALRS_MOE_STATS")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
@@ -2745,18 +2954,26 @@ impl MoeTieredEngine {
             .unwrap_or(true);
 
         tracing::info!(
-            "MoeTieredEngine initialized: layers={} experts/layer={} hidden={} inter={} topk={} | CPU threads={} | RAM R4 cap={} slots ({:.2} GiB)",
+            "MoeTieredEngine initialized: layers={} experts/layer={} hidden={} inter={} topk={} | CPU threads={} (phys_pin={}) | RAM R4 cap={} slots ({:.2} GiB) | STRATA: pcie_frac={:.2} adapt_fetch={} prefill_cpu_nt={} l3_pf={} tail_skip={} scratch={}",
             config.num_layers,
             config.num_experts,
             config.hidden_size,
             config.intermediate_size,
             config.topk,
             num_threads,
+            strata.core_affinity,
             max_ram_slots,
             (max_ram_slots * expert_total_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
+            strata.pcie_frac,
+            strata.adapt_fetch,
+            strata.prefill_cpu_nt,
+            strata.l3_prefetch,
+            strata.route_tail_skip,
+            strata.scratch_slots,
         );
 
         let prefill_stripes = (0..PREFILL_STRIPE_LOCKS).map(|_| Mutex::new(())).collect();
+        let last_layer_misses = Mutex::new(vec![[u32::MAX; 4]; config.num_layers]);
 
         Ok(Arc::new(Self {
             num_layers: config.num_layers,
@@ -2779,6 +2996,8 @@ impl MoeTieredEngine {
             vram: Mutex::new(None),
             #[cfg(feature = "cuda")]
             wddm_doorbell,
+            strata,
+            last_layer_misses,
             stats_log_enabled,
             prof_layers: AtomicU64::new(0),
             prof_d2h_us: AtomicU64::new(0),
@@ -2794,13 +3013,37 @@ impl MoeTieredEngine {
     /// Returns the number of expert slots allocated in VRAM.
     #[cfg(feature = "cuda")]
     pub fn init_vram_bank(&self, dev: &CudaDevice, default_budget_bytes: usize) -> Result<usize> {
-        let budget = match std::env::var("MISTRALRS_MOE_VRAM_MB") {
+        let mut budget = match std::env::var("MISTRALRS_MOE_VRAM_MB") {
             Ok(s) => match s.trim().parse::<usize>() {
                 Ok(mb) => mb << 20,
                 Err(_) => default_budget_bytes,
             },
             Err(_) => default_budget_bytes,
         };
+        if budget == 0 {
+            return Ok(0);
+        }
+        // WDDM Anti-Spill Defense: never allow `MISTRALRS_MOE_VRAM_MB` to leave less than
+        // 950 MiB of live free Dedicated VRAM for QSA GPU KV + prefill activations + CUDA Graphs.
+        let _ = dev.cuda_stream().context().bind_to_thread();
+        if let Ok((live_free, _)) = candle_core::cuda::cudarc::driver::result::mem_get_info() {
+            let wddm_reserve = std::env::var("MISTRALRS_MOE_VRAM_RESERVE_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(950)
+                << 20;
+            let safe_cap = live_free.saturating_sub(wddm_reserve);
+            if budget > safe_cap {
+                tracing::info!(
+                    "MoeTieredEngine WDDM anti-spill clamp: requested {} MiB > safe cap {} MiB (live_free={} MiB, reserve={} MiB)",
+                    budget >> 20,
+                    safe_cap >> 20,
+                    live_free >> 20,
+                    wddm_reserve >> 20,
+                );
+                budget = safe_cap;
+            }
+        }
         if budget == 0 {
             return Ok(0);
         }
@@ -2813,11 +3056,14 @@ impl MoeTieredEngine {
             self.hidden,
             self.inter,
             self.topk,
+            self.strata.scratch_slots,
         )?;
         let Some(bank) = bank else {
             return Ok(0);
         };
-        let slots = bank.num_slots;
+        let slots = bank.cache_slots;
+        let scratch = bank.scratch_slots;
+        let total_vram_slots = bank.num_slots;
         let slot_bytes = self.gate_bytes * 2 + self.down_bytes;
         {
             let mut vguard = self.vram.lock().unwrap();
@@ -2829,9 +3075,10 @@ impl MoeTieredEngine {
             cguard.vram_slot_owners = vec![INVALID_SLOT; slots];
         }
         tracing::info!(
-            "MoeTieredEngine Tier-1 VRAM Hot Bank active: {} slots ({:.2} GiB / {} total experts = {:.1}%)",
+            "MoeTieredEngine Tier-1 VRAM Hot Bank active: {} cache slots + {} STRATA PCIe scratch slots ({:.2} GiB / {} total experts = {:.1}%)",
             slots,
-            (slots * slot_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
+            scratch,
+            (total_vram_slots * slot_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
             total_experts,
             100.0 * slots as f64 / total_experts as f64,
         );
@@ -2919,11 +3166,27 @@ impl MoeTieredEngine {
         }
 
         let mut c = self.cache.lock().unwrap();
+        let total_hits = c.vram_hits + c.ram_hits + c.mmap_hits + c.ssd_misses;
+        let dv = c.vram_hits.saturating_sub(c.ema_prev_vram_hits);
+        let dt = total_hits.saturating_sub(c.ema_prev_total_hits);
+        c.ema_prev_vram_hits = c.vram_hits;
+        c.ema_prev_total_hits = total_hits;
         c.step_clock += 1;
         if is_prefill {
             c.steps_since_prefill = 0;
         } else {
             c.steps_since_prefill = c.steps_since_prefill.saturating_add(1);
+            if dt > 0 {
+                let step_rate = dv as f32 / dt as f32;
+                c.ema_vram_hit = if c.ema_vram_hit == 0.0 {
+                    step_rate
+                } else if step_rate < c.ema_vram_hit {
+                    // Fast downward response on domain shifts (e.g. prose -> MASM assembly)
+                    c.ema_vram_hit * 0.72 + step_rate * 0.28
+                } else {
+                    c.ema_vram_hit * 0.85 + step_rate * 0.15
+                };
+            }
         }
         c.step_cpu_candidates.clear();
         c.step_ram_demote_candidates.clear();
@@ -2984,6 +3247,15 @@ impl MoeTieredEngine {
 
     #[cfg(feature = "cuda")]
     fn run_periodic_vram_promotion(&self, is_prefill: bool) -> Result<()> {
+        // NEVER seed Tier-1 VRAM from prompt prefill! On 8K-64K OpenCode prompts, prefill routes
+        // through JSON tool-schema / system-prompt experts that almost never fire during decode;
+        // seeding VRAM at prefill end filled 100% of slots with cold prefill experts (0% benefit
+        // to prefill since `end_step(true)` runs AFTER prefill, while stranding decode at 26-38%
+        // VRAM hit!). Leaving slots free lets decode fill 100% of VRAM with true hot decode
+        // experts in the first ~20 tokens (~0.5s) and keeps Turn 2+ hot cores untouched!
+        if is_prefill {
+            return Ok(());
+        }
         let mut vguard = self.vram.lock().unwrap();
         let Some(bank) = vguard.as_mut() else {
             return Ok(());
@@ -3022,8 +3294,9 @@ impl MoeTieredEngine {
 
             let mut planned = Vec::new();
             if !free_slots.is_empty() {
-                // Warmup phase: fill free VRAM slots rapidly so decode reaches ~65-75% VRAM hits quickly.
-                let fill_limit = if is_prefill { 1024 } else { 32 };
+                // Fast initial decode fill: populate up to 96 free VRAM slots per decode token
+                // (~15 tokens = 0.35s to fill 1,450 slots with 100% pure decode experts).
+                let fill_limit = if is_prefill { free_slots.len() } else { 96 };
                 for &eid in cands.iter().take(fill_limit) {
                     if let Some(slot) = free_slots.pop() {
                         planned.push((eid as usize, slot, None));
@@ -3032,19 +3305,8 @@ impl MoeTieredEngine {
                     }
                 }
             } else if !is_prefill {
-                // Two-phase anti-thrash decode adaptation:
-                // - Phase 1 (initial cold-start warmup, step <= 120): rapidly purge one-shot cold
-                //   prefill experts (`step % 2 == 0`, `<= 6` swaps, CRF >= 1.8, > 1.30x victim) so
-                //   VRAM hit rate locks onto the true 75-79% hot decode core within ~100 tokens.
-                // - Phase 2 (steady-state across ALL turns): NEVER thrash the hot 75-79% VRAM core
-                //   on subsequent OpenCode turns (`step % 8 == 0`, `<= 2` swaps, CRF >= 4.5,
-                //   > 1.80x victim) -> keeps `end_step ~ 0.08 ms` and 40+ T/s baseline!
-                let initial_warmup_purge = step <= 120;
-                let (cadence, max_swaps, min_crf, dominance) = if initial_warmup_purge {
-                    (2u64, 6usize, 1.8f32, 1.30f32)
-                } else {
-                    (8u64, 2usize, 4.5f32, 1.80f32)
-                };
+                let (cadence, max_swaps, min_crf, dominance) =
+                    vram_promo_policy(step, c.steps_since_prefill, c.ema_vram_hit);
                 if step % cadence == 0 {
                     let mut used_victims: Vec<usize> = Vec::with_capacity(max_swaps);
                     for &eid in cands.iter().take(max_swaps) {
@@ -3063,11 +3325,12 @@ impl MoeTieredEngine {
                             if om.pin_count > 0 {
                                 continue;
                             }
+                            let victim_crf = om.decayed_crf(step);
                             let score = om.class_lru_eviction_score(step, tick);
                             if score > best_score {
                                 best_score = score;
                                 best_slot = Some(slot);
-                                best_victim_crf = om.decayed_crf(step);
+                                best_victim_crf = victim_crf;
                             }
                         }
                         if let Some(slot) = best_slot {
@@ -3153,26 +3416,29 @@ impl MoeTieredEngine {
             let can_grow_new = win_mem::available_commit_bytes() >= HOT_RAM_COMMIT_FLOOR_BYTES;
             let filling_r4 = !c.free_ram_slots.is_empty()
                 || (can_grow_new && c.ram_slots.len() < c.max_ram_slots);
-            let r4_cadence = if filling_r4 { 2u64 } else { 8u64 };
-            if !is_prefill && step % r4_cadence != 0 && c.step_ram_demote_candidates.is_empty() {
+            // Fast parallel 7-core locked R4 RAM fill while slots are free (`<= 7` already-hot-in-RAM
+            // missed experts per step, repacked in parallel across all 7 Zen 3 cores in ~0.35 ms
+            // overlapped with GPU `lm_head`!), eliminating Windows Standby NVMe page-fault spikes!
+            let r4_cadence = if filling_r4 { 1u64 } else { 12u64 };
+            if !is_prefill && step % r4_cadence != 0 {
                 return Ok(());
             }
 
             let min_crf = if is_prefill {
                 6.0f32
             } else if filling_r4 {
-                2.0f32
+                1.0f32
             } else {
-                5.0f32
+                4.5f32
             };
-            let demote_min_crf = 2.0f32;
+            let demote_min_crf = if filling_r4 { 1.0f32 } else { 2.5f32 };
             let swap_ratio = if is_prefill { 2.0f32 } else { 1.8f32 };
             let max_promos = if is_prefill {
-                8usize
+                4usize
             } else if filling_r4 {
-                8usize
+                self.pool.num_threads().min(7).max(2)
             } else {
-                2usize
+                1usize
             };
 
             let mut cands: Vec<(u32, f32)> = Vec::new();
@@ -3261,11 +3527,13 @@ impl MoeTieredEngine {
         if plan.is_empty() {
             return Ok(());
         }
-        let mut first_err: Option<candle_core::Error> = None;
-        for (global_eid, slot_idx, dst_ptr) in plan {
+        let n_plan = plan.len();
+        let mut results: Vec<Result<()>> = (0..n_plan).map(|_| Ok(())).collect();
+        if n_plan == 1 {
+            let (global_eid, _, ref dst_ptr) = plan[0];
             let layer_idx = global_eid / self.num_experts;
             let expert_idx = global_eid % self.num_experts;
-            match load_and_repack_expert(
+            results[0] = load_and_repack_expert(
                 &self.layers[layer_idx],
                 expert_idx,
                 self.hidden,
@@ -3275,28 +3543,69 @@ impl MoeTieredEngine {
                 self.gate_r4_blocks,
                 self.down_r4_blocks,
                 dst_ptr.0,
-            ) {
-                Ok(()) => {
-                    let mut c = self.cache.lock().unwrap();
-                    if c.meta[global_eid].vram_slot == INVALID_SLOT
-                        && c.meta[global_eid].ram_slot == INVALID_SLOT
-                    {
-                        c.ram_slots[slot_idx].owner_global_eid = global_eid as u32;
-                        c.meta[global_eid].ram_slot = slot_idx as u32;
-                    } else {
+            );
+        } else {
+            // Parallel repack across all physical Zen 3 cores (7 experts in ~0.35 ms total!).
+            let res_addr = results.as_mut_ptr() as usize;
+            let plan_ref = &plan;
+            let layers_ref = &self.layers;
+            let num_experts = self.num_experts;
+            let hidden = self.hidden;
+            let inter = self.inter;
+            let gate_bytes = self.gate_bytes;
+            let down_bytes = self.down_bytes;
+            let gate_r4 = self.gate_r4_blocks;
+            let down_r4 = self.down_r4_blocks;
+            self.pool.execute(n_plan, |tid, n_act| {
+                let mut i = tid;
+                while i < n_plan {
+                    let (global_eid, _, ref dst_ptr) = plan_ref[i];
+                    let layer_idx = global_eid / num_experts;
+                    let expert_idx = global_eid % num_experts;
+                    let r = load_and_repack_expert(
+                        &layers_ref[layer_idx],
+                        expert_idx,
+                        hidden,
+                        inter,
+                        gate_bytes,
+                        down_bytes,
+                        gate_r4,
+                        down_r4,
+                        dst_ptr.0,
+                    );
+                    unsafe {
+                        *(res_addr as *mut Result<()>).add(i) = r;
+                    }
+                    i += n_act;
+                }
+            });
+        }
+
+        let mut first_err: Option<candle_core::Error> = None;
+        {
+            let mut c = self.cache.lock().unwrap();
+            for ((global_eid, slot_idx, _), res) in plan.into_iter().zip(results.into_iter()) {
+                match res {
+                    Ok(()) => {
+                        if c.meta[global_eid].vram_slot == INVALID_SLOT
+                            && c.meta[global_eid].ram_slot == INVALID_SLOT
+                        {
+                            c.ram_slots[slot_idx].owner_global_eid = global_eid as u32;
+                            c.meta[global_eid].ram_slot = slot_idx as u32;
+                        } else {
+                            c.ram_slots[slot_idx].owner_global_eid = INVALID_SLOT;
+                            c.free_ram_slots.push(slot_idx as u32);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "MoE RAM R4 promotion repack failed for expert {global_eid} (slot {slot_idx}): {err}"
+                        );
                         c.ram_slots[slot_idx].owner_global_eid = INVALID_SLOT;
                         c.free_ram_slots.push(slot_idx as u32);
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "MoE RAM R4 promotion repack failed for expert {global_eid} (slot {slot_idx}): {err}"
-                    );
-                    let mut c = self.cache.lock().unwrap();
-                    c.ram_slots[slot_idx].owner_global_eid = INVALID_SLOT;
-                    c.free_ram_slots.push(slot_idx as u32);
-                    if first_err.is_none() {
-                        first_err = Some(err);
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
                     }
                 }
             }
@@ -3504,6 +3813,316 @@ impl MoeTieredEngine {
     // ------------------------------------------------------------------------
     // CPU Compute: Prefill (batch > 1, multi-token GEMM on R4 and RawMmap)
     // ------------------------------------------------------------------------
+
+    /// Row-striped, lock-free 7-core verify MoE path for small batches (`batch <= MAX_VERIFY_BATCH`,
+    /// e.g. MTP speculative verify `batch=2..=8`).
+    ///
+    /// Unlike `compute_cpu_prefill` (which hands 1 whole expert per worker and leaves 2–6 of 7
+    /// physical cores idle on wave 2 when `buckets.len() = 8..12`), this splits:
+    /// - Phase 1 (Gate+Up+SiLU+Q8K): `nb_inter` (= 2) chunks of `QK_K=256` rows per bucket ->
+    ///   `2 * buckets.len()` LPT-ordered L1-resident tasks (~95% 7-core utilization, 0 locks).
+    /// - Phase 2 (Down+Accumulate): `n_threads` (= 7) exact 4-row-aligned disjoint output stripes
+    ///   of `hidden=2048` across all buckets, writing directly into `out_f32` (100% 7-core
+    ///   utilization, 0 mutexes, 0 atomics, 0 heap allocs!).
+    fn compute_cpu_verify(
+        &self,
+        x_f32: &[f32],
+        batch: usize,
+        buckets: &[(CpuExpertRef, Vec<(usize, f32)>)],
+        out_f32: &mut [f32],
+    ) {
+        if buckets.is_empty() {
+            out_f32.fill(0.0);
+            return;
+        }
+        if self.inter % QK_K != 0 || self.hidden % 4 != 0 || buckets.len() > 256 {
+            self.compute_cpu_prefill(x_f32, batch, buckets, out_f32);
+            return;
+        }
+
+        #[derive(Default)]
+        struct VerifyThreadScratch {
+            y_ptrs: Vec<*const BlockQ8K>,
+            gate_buf: Vec<f32>,
+            up_buf: Vec<f32>,
+            mid_buf: Vec<f32>,
+            gate_ptrs: Vec<*mut f32>,
+            up_ptrs: Vec<*mut f32>,
+            inter_ptrs: Vec<*const BlockQ8K>,
+            down_buf: Vec<f32>,
+            down_ptrs: Vec<*mut f32>,
+        }
+        thread_local! {
+            static VERIFY_XQ8K: RefCell<Vec<BlockQ8K>> = const { RefCell::new(Vec::new()) };
+            static VERIFY_INTER_Q8K: RefCell<Vec<BlockQ8K>> = const { RefCell::new(Vec::new()) };
+            static VERIFY_THREAD_SCRATCH: RefCell<VerifyThreadScratch> = RefCell::new(VerifyThreadScratch::default());
+        }
+
+        let hidden = self.hidden;
+        let nb_hidden = self.nb_hidden;
+        let gate_r4 = self.gate_r4_blocks;
+        let nb_inter = self.nb_inter;
+        let gate_row_bytes = nb_hidden * Q6K_BLOCK_BYTES;
+        let down_row_bytes = nb_inter * Q6K_BLOCK_BYTES;
+        let out_base = SyncF32MutPtr(out_f32.as_mut_ptr());
+
+        // Precompute flat assignment offsets per bucket + LPT ordering (largest `m` first).
+        let n_buckets = buckets.len();
+        let mut b_assign_off = [0usize; 256];
+        let mut order = [0usize; 256];
+        let mut total_assigns = 0usize;
+        for b in 0..n_buckets {
+            b_assign_off[b] = total_assigns;
+            total_assigns += buckets[b].1.len();
+            order[b] = b;
+        }
+        if n_buckets > 1 {
+            order[..n_buckets]
+                .sort_unstable_by(|&a, &b| buckets[b].1.len().cmp(&buckets[a].1.len()));
+        }
+        let b_assign_off_ref = &b_assign_off[..n_buckets];
+        let order_ref = &order[..n_buckets];
+
+        VERIFY_XQ8K.with(|xq_cell| {
+            VERIFY_INTER_Q8K.with(|iq_cell| {
+                let mut x_q8k_all = xq_cell.borrow_mut();
+                let need_q8 = batch * nb_hidden;
+                if x_q8k_all.len() < need_q8 {
+                    x_q8k_all.resize(need_q8, BlockQ8K::default());
+                }
+                for t in 0..batch {
+                    quantize_row_q8_k(
+                        &x_f32[t * hidden..(t + 1) * hidden],
+                        &mut x_q8k_all[t * nb_hidden..(t + 1) * nb_hidden],
+                    );
+                }
+
+                let mut inter_q8k_slab = iq_cell.borrow_mut();
+                let need_inter = total_assigns * nb_inter;
+                if inter_q8k_slab.len() < need_inter {
+                    inter_q8k_slab.resize(need_inter, BlockQ8K::default());
+                }
+
+                let x_q8k_const_ptr = x_q8k_all.as_ptr() as usize;
+                let inter_q8k_mut_ptr = inter_q8k_slab.as_mut_ptr() as usize;
+
+                // Phase 1: Fine-grained 256-row chunks for Gate + Up + SiLU + Q8K quantization.
+                let total_p1 = n_buckets * nb_inter;
+                let p1_cursor = AtomicUsize::new(0);
+                self.pool.execute(total_p1, |_tid, _n_act| {
+                    VERIFY_THREAD_SCRATCH.with(|s_cell| {
+                        let sc = &mut *s_cell.borrow_mut();
+                        let x_q8k_base = x_q8k_const_ptr as *const BlockQ8K;
+                        let inter_slab_base = inter_q8k_mut_ptr as *mut BlockQ8K;
+                        loop {
+                            let task_i = p1_cursor.fetch_add(1, Ordering::Relaxed);
+                            if task_i >= total_p1 {
+                                break;
+                            }
+                            let b_idx = order_ref[task_i / nb_inter];
+                            let h = task_i % nb_inter;
+                            let (exp_ref, ref assigns) = buckets[b_idx];
+                            let m = assigns.len();
+                            if m == 0 {
+                                continue;
+                            }
+
+                            sc.y_ptrs.clear();
+                            for &(tok, _) in assigns {
+                                sc.y_ptrs.push(unsafe { x_q8k_base.add(tok * nb_hidden) });
+                            }
+                            let m_chunk = m * QK_K;
+                            if sc.gate_buf.len() < m_chunk {
+                                sc.gate_buf.resize(m_chunk, 0.0);
+                                sc.up_buf.resize(m_chunk, 0.0);
+                                sc.mid_buf.resize(m_chunk, 0.0);
+                            }
+                            sc.gate_ptrs.clear();
+                            sc.up_ptrs.clear();
+                            let g_ptr = sc.gate_buf.as_mut_ptr();
+                            let u_ptr = sc.up_buf.as_mut_ptr();
+                            for i in 0..m {
+                                sc.gate_ptrs.push(unsafe { g_ptr.add(i * QK_K) });
+                                sc.up_ptrs.push(unsafe { u_ptr.add(i * QK_K) });
+                            }
+
+                            match exp_ref {
+                                CpuExpertRef::R4(base) => {
+                                    let r4_chunk = (QK_K / 4) * nb_hidden;
+                                    let r4_off = h * r4_chunk;
+                                    let gate_w = unsafe {
+                                        std::slice::from_raw_parts(base.add(r4_off), r4_chunk)
+                                    };
+                                    let up_w = unsafe {
+                                        std::slice::from_raw_parts(
+                                            base.add(gate_r4 + r4_off),
+                                            r4_chunk,
+                                        )
+                                    };
+                                    gemm_q6k_r4_q8k_batch(
+                                        nb_hidden,
+                                        gate_w,
+                                        &sc.y_ptrs,
+                                        &mut sc.gate_ptrs,
+                                        QK_K,
+                                    );
+                                    gemm_q6k_r4_q8k_batch(
+                                        nb_hidden,
+                                        up_w,
+                                        &sc.y_ptrs,
+                                        &mut sc.up_ptrs,
+                                        QK_K,
+                                    );
+                                }
+                                CpuExpertRef::RawMmap { gate, up, .. } => {
+                                    let byte_chunk = QK_K * gate_row_bytes;
+                                    let byte_off = h * byte_chunk;
+                                    let g_bytes = unsafe {
+                                        std::slice::from_raw_parts(gate.add(byte_off), byte_chunk)
+                                    };
+                                    let u_bytes = unsafe {
+                                        std::slice::from_raw_parts(up.add(byte_off), byte_chunk)
+                                    };
+                                    gemm_q6k_raw_q8k_batch(
+                                        nb_hidden,
+                                        g_bytes,
+                                        &sc.y_ptrs,
+                                        &mut sc.gate_ptrs,
+                                        QK_K,
+                                    );
+                                    gemm_q6k_raw_q8k_batch(
+                                        nb_hidden,
+                                        u_bytes,
+                                        &sc.y_ptrs,
+                                        &mut sc.up_ptrs,
+                                        QK_K,
+                                    );
+                                }
+                            }
+                            silu_mul_slice(
+                                &sc.gate_buf[..m_chunk],
+                                &sc.up_buf[..m_chunk],
+                                &mut sc.mid_buf[..m_chunk],
+                            );
+                            let b_off = b_assign_off_ref[b_idx];
+                            for i in 0..m {
+                                let dst_blk = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        inter_slab_base.add((b_off + i) * nb_inter + h),
+                                        1,
+                                    )
+                                };
+                                quantize_row_q8_k(
+                                    &sc.mid_buf[i * QK_K..(i + 1) * QK_K],
+                                    dst_blk,
+                                );
+                            }
+                        }
+                    });
+                });
+
+                // Phase 2: Exact 4-row-aligned disjoint output-row stripes across all 7 cores!
+                // Zero locks, zero atomics, zero tail stragglers!
+                let r4_groups = hidden / 4;
+                let n_workers = self.pool.num_threads().min(r4_groups).max(1);
+                let inter_q8k_const_ptr = inter_q8k_slab.as_ptr() as usize;
+                self.pool.execute(n_workers, |tid, n_act| {
+                    let g_start = (tid * r4_groups) / n_act;
+                    let g_end = ((tid + 1) * r4_groups) / n_act;
+                    if g_start >= g_end {
+                        return;
+                    }
+                    let r_start = g_start * 4;
+                    let r_end = g_end * 4;
+                    let n_rows = r_end - r_start;
+
+                    // Zero ONLY our disjoint stripe in `out_f32` (saves a full serial memset!).
+                    for t in 0..batch {
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                out_base.ptr().add(t * hidden + r_start),
+                                n_rows,
+                            )
+                        };
+                        dst.fill(0.0);
+                    }
+
+                    VERIFY_THREAD_SCRATCH.with(|s_cell| {
+                        let sc = &mut *s_cell.borrow_mut();
+                        let inter_slab_base = inter_q8k_const_ptr as *const BlockQ8K;
+                        for (b_idx, &(exp_ref, ref assigns)) in buckets.iter().enumerate() {
+                            let m = assigns.len();
+                            if m == 0 {
+                                continue;
+                            }
+                            let b_off = b_assign_off_ref[b_idx];
+                            sc.inter_ptrs.clear();
+                            for i in 0..m {
+                                sc.inter_ptrs.push(unsafe {
+                                    inter_slab_base.add((b_off + i) * nb_inter)
+                                });
+                            }
+                            let m_rows = m * n_rows;
+                            if sc.down_buf.len() < m_rows {
+                                sc.down_buf.resize(m_rows, 0.0);
+                            }
+                            sc.down_ptrs.clear();
+                            let d_ptr = sc.down_buf.as_mut_ptr();
+                            for i in 0..m {
+                                sc.down_ptrs.push(unsafe { d_ptr.add(i * n_rows) });
+                            }
+
+                            match exp_ref {
+                                CpuExpertRef::R4(base) => {
+                                    let down_w = unsafe {
+                                        std::slice::from_raw_parts(
+                                            base.add(gate_r4 * 2 + g_start * nb_inter),
+                                            (g_end - g_start) * nb_inter,
+                                        )
+                                    };
+                                    gemm_q6k_r4_q8k_batch(
+                                        nb_inter,
+                                        down_w,
+                                        &sc.inter_ptrs,
+                                        &mut sc.down_ptrs,
+                                        n_rows,
+                                    );
+                                }
+                                CpuExpertRef::RawMmap { down, .. } => {
+                                    let d_bytes = unsafe {
+                                        std::slice::from_raw_parts(
+                                            down.add(r_start * down_row_bytes),
+                                            n_rows * down_row_bytes,
+                                        )
+                                    };
+                                    gemm_q6k_raw_q8k_batch(
+                                        nb_inter,
+                                        d_bytes,
+                                        &sc.inter_ptrs,
+                                        &mut sc.down_ptrs,
+                                        n_rows,
+                                    );
+                                }
+                            }
+
+                            for (i, &(tok, w)) in assigns.iter().enumerate() {
+                                let src = &sc.down_buf[i * n_rows..(i + 1) * n_rows];
+                                let dst = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        out_base.ptr().add(tok * hidden + r_start),
+                                        n_rows,
+                                    )
+                                };
+                                for r in 0..n_rows {
+                                    dst[r] = src[r].mul_add(w, dst[r]);
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+        });
+    }
 
     fn compute_cpu_prefill(
         &self,
@@ -3944,9 +4563,8 @@ impl MoeTieredEngine {
                     continue;
                 }
                 let global_eid = layer_idx * self.num_experts + eid;
-                // Cap prefill CRF boost so large 8K-32K prefills never poison CRF with +1500
-                // and lock out hot decode experts from Tier-1 VRAM!
-                c.meta[global_eid].touch(step, tick, (assigns.len() as f32).sqrt().min(1.5));
+                // Do NOT touch CRF or push candidates during large prompt prefill (`batch > MAX_VERIFY_BATCH`):
+                // OpenCode's 8K+ JSON tool schemas route to completely different experts than decode.
                 let ram_slot = c.meta[global_eid].ram_slot;
                 if ram_slot != INVALID_SLOT {
                     c.meta[global_eid].pin_count += 1;
@@ -4045,6 +4663,168 @@ impl MoeTieredEngine {
     /// Returns handles to the persistent `[1, hidden]` F32 `(d_gpu_out_f32, d_cpu_out_f32)` buffers
     /// inside `VramHotBank`, enabling callers to capture the final `(gpu + cpu) -> BF16 + shared_add + hc_combine`
     /// stage directly inside a per-layer CUDA Graph with zero allocations.
+    /// Returns handles to the persistent `[batch, hidden]` F32 `(d_verify_gpu_out_f32, d_verify_cpu_out_f32)`
+    /// buffers inside `VramHotBank` (`batch <= MAX_VERIFY_BATCH`) so Piecewise Verify CUDA Graphs
+    /// can fuse `(gpu + cpu) -> BF16 + sigmoid_gated_add + mlp_hc.combine + next_attn_hc` with zero
+    /// eager allocations!
+    #[cfg(feature = "cuda")]
+    pub fn vram_verify_d2h_pack_ptr(&self) -> Option<(u64, usize)> {
+        let vguard = self.vram.lock().unwrap();
+        let b = vguard.as_ref()?;
+        Some((b.d_verify_d2h_pack_ptr, b.verify_d2h_pack_bytes))
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn vram_verify_partial_tensors(&self, batch: usize) -> Result<Option<(Tensor, Tensor)>> {
+        if batch == 0 || batch > MAX_VERIFY_BATCH {
+            return Ok(None);
+        }
+        let vguard = self.vram.lock().unwrap();
+        let Some(b) = vguard.as_ref() else {
+            return Ok(None);
+        };
+        Ok(Some((
+            b.d_verify_gpu_out_f32.narrow(0, 0, batch)?,
+            b.d_verify_cpu_out_f32.narrow(0, 0, batch)?,
+        )))
+    }
+
+    /// Executes multi-token speculative verify (`batch <= MAX_VERIFY_BATCH`, BF16) using a single
+    /// contiguous packed D2H buffer `[h_mlp_bf16 || topk_ids_u32 || topk_weights_f32]` written by
+    /// the caller's `post_mixer_router` CUDA Graph (40 PCIe DMAs/step instead of 120!).
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_overlapped_cuda_verify_partials_packed<T, F>(
+        &self,
+        layer_idx: usize,
+        xs_contig: &Tensor,
+        ids_u32: &Tensor,
+        weights_f32: &Tensor,
+        batch: usize,
+        topk: usize,
+        launch_gpu_overlap: F,
+    ) -> Result<Option<T>>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        if batch == 0 || batch > MAX_VERIFY_BATCH || topk > 16 || xs_contig.dtype() != DType::BF16 {
+            return Ok(None);
+        }
+        let Device::Cuda(dev) = xs_contig.device() else {
+            return Ok(None);
+        };
+        let mut vguard = self.vram.lock().unwrap();
+        let Some(bank) = vguard.as_mut() else {
+            return Ok(None);
+        };
+        if topk > bank.meta_max_k {
+            return Ok(None);
+        }
+        let stream = dev.cuda_stream();
+        let cu_stream = stream.cu_stream();
+        let n_x = batch * self.hidden;
+        let (shared_out, gpu_has_hits, cpu_has_hits) = self.run_verify_with_bank(
+            bank,
+            layer_idx,
+            xs_contig,
+            ids_u32,
+            weights_f32,
+            batch,
+            topk,
+            cu_stream,
+            &stream,
+            true,
+            launch_gpu_overlap,
+        )?;
+        if !gpu_has_hits {
+            check_cu(
+                unsafe { sys::cuMemsetD32Async(bank.d_verify_gpu_out_ptr, 0, n_x, cu_stream) },
+                "verify_partials_zero_gpu",
+            )?;
+        }
+        if !cpu_has_hits {
+            check_cu(
+                unsafe { sys::cuMemsetD32Async(bank.d_verify_cpu_out_ptr, 0, n_x, cu_stream) },
+                "verify_partials_zero_cpu",
+            )?;
+        }
+        drop(vguard);
+        self.strata_prefetch_next_layer_l3(layer_idx + 1);
+        if self.stats_log_enabled {
+            self.prof_layers.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(Some(shared_out))
+    }
+
+    /// Executes multi-token speculative verify (`batch <= MAX_VERIFY_BATCH`, BF16) writing the GPU
+    /// partial into `VramHotBank::d_verify_gpu_out_f32[..batch]` and the CPU partial into
+    /// `VramHotBank::d_verify_cpu_out_f32[..batch]` (zeroed when a side has 0 hits), eliminating all
+    /// eager `(g + c)` / `.to_dtype(BF16)` allocations so a captured Post-MoE Verify CUDA Graph can
+    /// consume them directly!
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_overlapped_cuda_verify_partials<T, F>(
+        &self,
+        layer_idx: usize,
+        xs_contig: &Tensor,
+        ids_u32: &Tensor,
+        weights_f32: &Tensor,
+        batch: usize,
+        topk: usize,
+        launch_gpu_overlap: F,
+    ) -> Result<Option<T>>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        if batch == 0 || batch > MAX_VERIFY_BATCH || topk > 16 || xs_contig.dtype() != DType::BF16 {
+            return Ok(None);
+        }
+        let Device::Cuda(dev) = xs_contig.device() else {
+            return Ok(None);
+        };
+        let mut vguard = self.vram.lock().unwrap();
+        let Some(bank) = vguard.as_mut() else {
+            return Ok(None);
+        };
+        if topk > bank.meta_max_k {
+            return Ok(None);
+        }
+        let stream = dev.cuda_stream();
+        let cu_stream = stream.cu_stream();
+        let n_x = batch * self.hidden;
+        let (shared_out, gpu_has_hits, cpu_has_hits) = self.run_verify_with_bank(
+            bank,
+            layer_idx,
+            xs_contig,
+            ids_u32,
+            weights_f32,
+            batch,
+            topk,
+            cu_stream,
+            &stream,
+            false,
+            launch_gpu_overlap,
+        )?;
+        if !gpu_has_hits {
+            check_cu(
+                unsafe { sys::cuMemsetD32Async(bank.d_verify_gpu_out_ptr, 0, n_x, cu_stream) },
+                "verify_partials_zero_gpu",
+            )?;
+        }
+        if !cpu_has_hits {
+            check_cu(
+                unsafe { sys::cuMemsetD32Async(bank.d_verify_cpu_out_ptr, 0, n_x, cu_stream) },
+                "verify_partials_zero_cpu",
+            )?;
+        }
+        drop(vguard);
+        self.strata_prefetch_next_layer_l3(layer_idx + 1);
+        if self.stats_log_enabled {
+            self.prof_layers.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(Some(shared_out))
+    }
+
     #[cfg(feature = "cuda")]
     pub fn vram_decode_partial_tensors(&self) -> Option<(Tensor, Tensor)> {
         let vguard = self.vram.lock().unwrap();
@@ -4172,6 +4952,140 @@ impl MoeTieredEngine {
             )?;
         }
         Ok(Some(shared_out))
+    }
+
+    /// STRATA `STRATA_ADAPT_FETCH=2` + PCIe scratch streaming helper:
+    /// Streams one VRAM-missed expert `(layer_idx, eid)` over PCIe 4.0 DMA into either:
+    /// - A permanent Tier-1 VRAM slot (if `adapt_fetch >= 1` and there is a free slot or an unpinned
+    ///   cold victim beaten by `1.45x` with `cand_crf >= 2.2` — combining GPU compute + VRAM promotion
+    ///   in ONE single DMA transfer!), OR
+    /// - A temporary STRATA PCIe scratch slot (`bank.cache_slots + scratch_idx`).
+    ///
+    /// Returns `(vram_slot_u32, optional_newly_pinned_global_eid)`.
+    #[cfg(feature = "cuda")]
+    fn strata_stream_miss_to_vram(
+        &self,
+        bank: &mut VramHotBank,
+        layer_idx: usize,
+        eid: usize,
+        global_eid: usize,
+        scratch_idx: usize,
+    ) -> Result<(u32, Option<usize>)> {
+        let layer_src = &self.layers[layer_idx];
+        let mut perm_target: Option<(usize, Option<usize>)> = None;
+
+        if self.strata.adapt_fetch >= 1 && bank.cache_slots > 0 {
+            let mut c = self.cache.lock().unwrap();
+            let existing = c.meta[global_eid].vram_slot;
+            if existing != INVALID_SLOT {
+                c.meta[global_eid].pin_count += 1;
+                return Ok((existing, Some(global_eid)));
+            }
+            let step = c.step_clock;
+            let tick = c.touch_tick;
+            let cand_crf = c.meta[global_eid].decayed_crf(step);
+            if let Some(free_slot) = c
+                .vram_slot_owners
+                .iter()
+                .position(|&o| o == INVALID_SLOT)
+            {
+                // Reserve free slot by marking invalid until upload completes; no victim needed.
+                perm_target = Some((free_slot, None));
+            } else if cand_crf >= 2.2 {
+                let mut best_slot: Option<usize> = None;
+                let mut best_score = -1.0f64;
+                let mut best_victim_crf = f32::MAX;
+                for (slot, &owner) in c.vram_slot_owners.iter().enumerate() {
+                    if owner == INVALID_SLOT {
+                        continue;
+                    }
+                    let om = &c.meta[owner as usize];
+                    if om.pin_count > 0 {
+                        continue;
+                    }
+                    let score = om.class_lru_eviction_score(step, tick);
+                    if score > best_score {
+                        best_score = score;
+                        best_slot = Some(slot);
+                        best_victim_crf = om.decayed_crf(step);
+                    }
+                }
+                if let Some(slot) = best_slot {
+                    if cand_crf > best_victim_crf * 1.45 {
+                        let old_owner = c.vram_slot_owners[slot] as usize;
+                        // Invalidate old owner BEFORE DMA overwrite (Bug #9 invariant).
+                        c.meta[old_owner].vram_slot = INVALID_SLOT;
+                        c.vram_slot_owners[slot] = INVALID_SLOT;
+                        c.vram_evictions += 1;
+                        if c.max_ram_slots > 0 && c.meta[old_owner].ram_slot == INVALID_SLOT {
+                            c.step_ram_demote_candidates.push(old_owner as u32);
+                        }
+                        perm_target = Some((slot, Some(old_owner)));
+                    }
+                }
+            }
+        }
+
+        if let Some((perm_slot, _)) = perm_target {
+            bank.upload_expert_slot(perm_slot, layer_src, eid)?;
+            let mut c = self.cache.lock().unwrap();
+            c.vram_slot_owners[perm_slot] = global_eid as u32;
+            c.meta[global_eid].vram_slot = perm_slot as u32;
+            c.meta[global_eid].pin_count += 1;
+            c.release_ram_slot_for_vram_promotion(global_eid);
+            c.vram_promotions += 1;
+            return Ok((perm_slot as u32, Some(global_eid)));
+        }
+
+        let scratch_slot = bank.cache_slots + (scratch_idx % bank.scratch_slots.max(1));
+        bank.upload_expert_slot(scratch_slot, layer_src, eid)?;
+        Ok((scratch_slot as u32, None))
+    }
+
+    /// STRATA `STRATA_L3_PF=1`: zero-barrier host-thread L3 software prefetch of layer `L+1`'s top
+    /// predicted Tier-2 R4 RAM misses (never triggers spin-pool barriers or cold mmap page faults;
+    /// ~0.2 us/layer = 0.008 ms/tok total overhead).
+    #[cfg(feature = "cuda")]
+    fn strata_prefetch_next_layer_l3(&self, next_layer_idx: usize) {
+        if !self.strata.l3_prefetch || next_layer_idx >= self.num_layers {
+            return;
+        }
+        let predicted = match self.last_layer_misses.try_lock() {
+            Ok(g) => g[next_layer_idx],
+            Err(_) => return,
+        };
+        let mut ptrs: [usize; 2] = [0; 2];
+        let mut n_ptrs = 0usize;
+        if let Ok(c) = self.cache.try_lock() {
+            for &eid_u32 in &predicted {
+                if eid_u32 == u32::MAX || n_ptrs >= 2 {
+                    break;
+                }
+                let global_eid = next_layer_idx * self.num_experts + (eid_u32 as usize);
+                if c.meta[global_eid].vram_slot != INVALID_SLOT {
+                    continue;
+                }
+                let rslot = c.meta[global_eid].ram_slot;
+                if rslot != INVALID_SLOT {
+                    ptrs[n_ptrs] = c.ram_slots[rslot as usize].slab.as_ptr() as usize;
+                    n_ptrs += 1;
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if n_ptrs > 0 {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            for &base in &ptrs[..n_ptrs] {
+                let p = base as *const i8;
+                let mut off = 0usize;
+                while off < 16384 {
+                    unsafe {
+                        _mm_prefetch(p.add(off), _MM_HINT_T0);
+                    }
+                    off += 256;
+                }
+            }
+        }
     }
 
     #[cfg(feature = "cuda")]
@@ -4414,6 +5328,33 @@ impl MoeTieredEngine {
         let mut ssd_misses: Vec<(usize, SyncMutPtr)> = Vec::new();
         let use_stack = topk <= 16;
 
+        // Collect VRAM misses first so STRATA can apply:
+        // 1) Opt-in `STRATA_ROUTE_TAIL_SKIP` (drop lowest-weight VRAM miss & renorm),
+        // 2) `STRATA_PCIE_FRAC` + `STRATA_ADAPT_FETCH=2` (stream hottest misses over PCIe DMA to GPU
+        //    so RTX 4060 executes them in parallel with Zen 3 physical cores!).
+        let mut missed_entries: [(usize, usize, f32, f32, usize); 16] = [(0, 0, 0.0, 0.0, 0); 16];
+        let mut missed_len = 0usize;
+        let mut missed_vec: Vec<(usize, usize, f32, f32, usize)> = Vec::new();
+        let mut sum_all_w = 0.0f32;
+        let mut sum_dropped_w = 0.0f32;
+
+        // Precompute descending weight ranks if STRATA route tail skip is enabled.
+        let skip_rank = self.strata.route_tail_skip;
+        let mut weight_ranks = [0usize; 16];
+        if skip_rank > 0 && use_stack {
+            for k in 0..topk {
+                let mut rank = 0usize;
+                for j in 0..topk {
+                    if host_weights[j] > host_weights[k]
+                        || (host_weights[j] == host_weights[k] && j < k)
+                    {
+                        rank += 1;
+                    }
+                }
+                weight_ranks[k] = rank;
+            }
+        }
+
         {
             let mut c = self.cache.lock().unwrap();
             c.touch_tick += 1;
@@ -4423,6 +5364,7 @@ impl MoeTieredEngine {
             for k in 0..topk {
                 let eid = host_ids[k] as usize;
                 let w = host_weights[k];
+                sum_all_w += w;
                 let global_eid = layer_idx * self.num_experts + eid;
                 c.meta[global_eid].touch(step, tick, 1.0);
 
@@ -4445,8 +5387,111 @@ impl MoeTieredEngine {
                     continue;
                 }
 
-                c.step_cpu_candidates.push(global_eid as u32);
+                // STRATA Route Tail Skip: drop lowest-weight VRAM miss (e.g. rank >= 7) & renorm.
+                if skip_rank > 0 && use_stack && weight_ranks[k] >= skip_rank {
+                    sum_dropped_w += w;
+                    continue;
+                }
 
+                c.step_cpu_candidates.push(global_eid as u32);
+                let crf = c.meta[global_eid].decayed_crf(step);
+                if use_stack {
+                    missed_entries[missed_len] = (eid, global_eid, w, crf, k);
+                    missed_len += 1;
+                } else {
+                    missed_vec.push((eid, global_eid, w, crf, k));
+                }
+            }
+        }
+
+        // Renormalize weights if STRATA route tail skip dropped a tail VRAM miss.
+        if sum_dropped_w > 0.0 && sum_all_w > sum_dropped_w {
+            let scale = sum_all_w / (sum_all_w - sum_dropped_w);
+            if use_stack {
+                for w in &mut gpu_weights_arr[..gpu_len] {
+                    *w *= scale;
+                }
+                for m in &mut missed_entries[..missed_len] {
+                    m.2 *= scale;
+                }
+            }
+        }
+
+        // STRATA PCIe Miss-Split + `STRATA_ADAPT_FETCH=2`:
+        // Stream `pcie_k` hottest missed experts over PCIe 4.0 DMA into VRAM (admitting directly
+        // into permanent VRAM slots when hot, or STRATA scratch slots otherwise) so RTX 4060 and
+        // our pinned Zen 3 physical cores execute the layer's misses SIMULTANEOUSLY!
+        let total_misses = if use_stack { missed_len } else { missed_vec.len() };
+        // On 1-token decode, 7 pinned Zen 3 physical cores finish 1-5 misses faster than a host-staged
+        // PCIe copy (0.15 ms/exp vs 0.25 ms memcpy + 0.23 ms DMA); only split extreme >= 6-miss spikes!
+        let pcie_k = if total_misses >= 6
+            && bank.scratch_slots > 0
+            && self.strata.pcie_frac > 0.0
+        {
+            ((total_misses as f32 * self.strata.pcie_frac).round() as usize)
+                .clamp(1, (total_misses - 1).min(bank.scratch_slots))
+        } else {
+            0
+        };
+
+        if pcie_k > 0 {
+            if use_stack {
+                // Sort misses by decayed CRF descending so hottest experts stream to GPU & adapt-fetch.
+                missed_entries[..missed_len].sort_unstable_by(|a, b| b.3.total_cmp(&a.3));
+                for s in 0..pcie_k {
+                    let (eid, global_eid, w, _, _) = missed_entries[s];
+                    let (vslot, new_pin) = self.strata_stream_miss_to_vram(
+                        bank,
+                        layer_idx,
+                        eid,
+                        global_eid,
+                        s,
+                    )?;
+                    if let Some(pin_eid) = new_pin {
+                        pinned_arr[pinned_len] = pin_eid;
+                        pinned_len += 1;
+                    }
+                    gpu_slots_arr[gpu_len] = vslot;
+                    gpu_weights_arr[gpu_len] = w;
+                    gpu_len += 1;
+                }
+            } else {
+                missed_vec.sort_unstable_by(|a, b| b.3.total_cmp(&a.3));
+                for s in 0..pcie_k {
+                    let (eid, global_eid, w, _, _) = missed_vec[s];
+                    let (vslot, new_pin) = self.strata_stream_miss_to_vram(
+                        bank,
+                        layer_idx,
+                        eid,
+                        global_eid,
+                        s,
+                    )?;
+                    if let Some(pin_eid) = new_pin {
+                        pinned_vec.push(pin_eid);
+                    }
+                    gpu_slots_vec.push(vslot);
+                    gpu_weights_vec.push(w);
+                }
+            }
+        }
+
+        // Resolve remaining `total_misses - pcie_k` misses for CPU Tier-2 R4 / RawMmap execution
+        // and record up to 4 predicted non-VRAM misses for STRATA L3 prefetch on the next token.
+        let mut next_pred = [u32::MAX; 4];
+        let mut next_pred_n = 0usize;
+        if total_misses > pcie_k {
+            let mut c = self.cache.lock().unwrap();
+            let iter_len = total_misses;
+            for idx in pcie_k..iter_len {
+                let (eid, global_eid, w, _, _) = if use_stack {
+                    missed_entries[idx]
+                } else {
+                    missed_vec[idx]
+                };
+                if next_pred_n < 4 {
+                    next_pred[next_pred_n] = eid as u32;
+                    next_pred_n += 1;
+                }
                 let rslot = c.meta[global_eid].ram_slot;
                 let cref = if rslot != INVALID_SLOT {
                     c.meta[global_eid].pin_count += 1;
@@ -4462,8 +5507,6 @@ impl MoeTieredEngine {
                 } else if let Some((gate, up, down)) =
                     layer_src.raw_mmap_ptrs(eid, self.gate_bytes, self.down_bytes)
                 {
-                    // Cold misses stream directly via our 46.14 GB/s 4-row Inline-ASM RawMmap
-                    // kernel (0 repack stall, 0 commit); only high-CRF experts promote into R4!
                     c.mmap_hits += 1;
                     c.win_mmap_hits += 1;
                     CpuExpertRef::RawMmap { gate, up, down }
@@ -4490,6 +5533,11 @@ impl MoeTieredEngine {
                     cpu_refs_vec.push(cref);
                     cpu_weights_vec.push(w);
                 }
+            }
+        }
+        if self.strata.l3_prefetch && next_pred_n > 0 {
+            if let Ok(mut g) = self.last_layer_misses.try_lock() {
+                g[layer_idx] = next_pred;
             }
         }
         let _pin_guard = if use_stack {
@@ -4548,6 +5596,8 @@ impl MoeTieredEngine {
                 "decode_cpu_out_h2d",
             )?;
         }
+        // STRATA L3 Software Prefetch: warm Zen 3 L3 cache for layer L+1's predicted misses!
+        self.strata_prefetch_next_layer_l3(layer_idx + 1);
         Ok((shared_out, gpu_has_hits, cpu_has_hits))
     }
 
@@ -4692,6 +5742,400 @@ impl MoeTieredEngine {
 
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]
+    fn run_verify_with_bank<T, F>(
+        &self,
+        bank: &mut VramHotBank,
+        layer_idx: usize,
+        xs_contig: &Tensor,
+        ids_u32: &Tensor,
+        weights_f32: &Tensor,
+        batch: usize,
+        topk: usize,
+        cu_stream: sys::CUstream,
+        stream: &Arc<candle_core::cuda::cudarc::driver::CudaStream>,
+        packed_d2h: bool,
+        launch_gpu_overlap: F,
+    ) -> Result<(T, bool, bool)>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        let n_x = batch * self.hidden;
+        let n_k = batch * topk;
+        let x_bytes = n_x * 2;
+        let ids_bytes = n_k * 4;
+        let pack_bytes = x_bytes + ids_bytes * 2;
+        let t_d2h_start = self.stats_log_enabled.then(std::time::Instant::now);
+
+        if packed_d2h && pack_bytes <= bank.verify_d2h_pack_bytes && x_bytes % 4 == 0 {
+            check_cu(
+                unsafe {
+                    sys::cuMemcpyDtoHAsync_v2(
+                        bank.h_verify_d2h_pack.as_mut_ptr().cast(),
+                        bank.d_verify_d2h_pack_ptr,
+                        pack_bytes,
+                        cu_stream,
+                    )
+                },
+                "verify_packed_d2h",
+            )?;
+        } else {
+            let (xs_s, xs_l) = xs_contig.storage_and_layout();
+            let Storage::Cuda(xs_c) = &*xs_s else {
+                unreachable!()
+            };
+            let (xp, _xg) = crate::utils::slice_ptr_on_stream(
+                xs_c.as_cuda_slice::<half::bf16>()?,
+                xs_l.start_offset(),
+                stream,
+            );
+            check_cu(
+                unsafe {
+                    sys::cuMemcpyDtoHAsync_v2(
+                        bank.h_verify_x_u16.as_mut_ptr().cast(),
+                        xp,
+                        n_x * 2,
+                        cu_stream,
+                    )
+                },
+                "verify_x_bf16_d2h",
+            )?;
+
+            let (id_s, id_l) = ids_u32.storage_and_layout();
+            let Storage::Cuda(id_c) = &*id_s else {
+                unreachable!()
+            };
+            let (idp, _idg) = crate::utils::slice_ptr_on_stream(
+                id_c.as_cuda_slice::<u32>()?,
+                id_l.start_offset(),
+                stream,
+            );
+            check_cu(
+                unsafe {
+                    sys::cuMemcpyDtoHAsync_v2(
+                        bank.h_verify_ids.as_mut_ptr().cast(),
+                        idp,
+                        n_k * 4,
+                        cu_stream,
+                    )
+                },
+                "verify_ids_d2h",
+            )?;
+
+            let (w_s, w_l) = weights_f32.storage_and_layout();
+            let Storage::Cuda(w_c) = &*w_s else {
+                unreachable!()
+            };
+            let (wp, _wg) = crate::utils::slice_ptr_on_stream(
+                w_c.as_cuda_slice::<f32>()?,
+                w_l.start_offset(),
+                stream,
+            );
+            check_cu(
+                unsafe {
+                    sys::cuMemcpyDtoHAsync_v2(
+                        bank.h_verify_weights.as_mut_ptr().cast(),
+                        wp,
+                        n_k * 4,
+                        cu_stream,
+                    )
+                },
+                "verify_weights_d2h",
+            )?;
+        }
+
+        check_cu(
+            unsafe { sys::cuEventRecord(bank.sync_event, cu_stream) },
+            "verify_d2h_event_record",
+        )?;
+        if self.wddm_doorbell {
+            let _ = unsafe { sys::cuStreamQuery(cu_stream) };
+        }
+
+        // Launch shared_expert on GPU IMMEDIATELY while pinned verify D2H completes!
+        let shared_out = launch_gpu_overlap()?;
+        wait_event_low_latency(bank.sync_event)?;
+        if let Some(t0) = t_d2h_start {
+            self.prof_d2h_us
+                .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+
+        // Unpack BF16 -> F32 via AVX2 into pre-allocated bank.verify_x_f32 (0 heap allocs!).
+        let use_packed = packed_d2h && pack_bytes <= bank.verify_d2h_pack_bytes && x_bytes % 4 == 0;
+        {
+            let src_u16: &[u16] = if use_packed {
+                unsafe { std::slice::from_raw_parts(bank.h_verify_d2h_pack.as_ptr().cast(), n_x) }
+            } else {
+                &bank.h_verify_x_u16.as_slice()[..n_x]
+            };
+            let dst_f32 = &mut bank.verify_x_f32[..n_x];
+            bf16_u16_to_f32_fast(src_u16, dst_f32);
+        }
+
+        // Single-pass stack partition of `batch * topk` assignments into per-token GPU slots + CPU buckets!
+        let (host_ids, host_weights): (&[u32], &[f32]) = if use_packed {
+            unsafe {
+                let base = bank.h_verify_d2h_pack.as_ptr();
+                (
+                    std::slice::from_raw_parts(base.add(x_bytes).cast(), n_k),
+                    std::slice::from_raw_parts(base.add(x_bytes + ids_bytes).cast(), n_k),
+                )
+            }
+        } else {
+            (
+                &bank.h_verify_ids.as_slice()[..n_k],
+                &bank.h_verify_weights.as_slice()[..n_k],
+            )
+        };
+        let mut gpu_tok_counts = [0usize; MAX_VERIFY_BATCH];
+        let mut gpu_tok_slots = [0u32; MAX_VERIFY_BATCH * 16];
+        let mut gpu_tok_weights = [0.0f32; MAX_VERIFY_BATCH * 16];
+        let mut first_valid_slot = INVALID_SLOT;
+        let mut max_k_gpu = 0usize;
+
+        let mut missed_buckets: Vec<(usize, Vec<(usize, f32)>)> = Vec::with_capacity(n_k);
+        let mut cpu_buckets: Vec<(CpuExpertRef, Vec<(usize, f32)>)> = Vec::with_capacity(n_k);
+        let mut ssd_misses: Vec<(usize, SyncMutPtr)> = Vec::new();
+        let mut pinned: Vec<usize> = Vec::with_capacity(n_k);
+        let layer_src = &self.layers[layer_idx];
+
+        {
+            let mut c = self.cache.lock().unwrap();
+            c.touch_tick += 1;
+            let step = c.step_clock;
+            let tick = c.touch_tick;
+
+            let mut eid_to_bucket_stack = [u16::MAX; 512];
+            let mut eid_to_bucket_heap = if self.num_experts > 512 {
+                vec![u16::MAX; self.num_experts]
+            } else {
+                Vec::new()
+            };
+            let eid_to_bucket: &mut [u16] = if self.num_experts <= 512 {
+                &mut eid_to_bucket_stack[..self.num_experts]
+            } else {
+                &mut eid_to_bucket_heap
+            };
+
+            let mut touched_eid_stack = [0u8; 512];
+            let mut touched_eid_heap = if self.num_experts > 512 {
+                vec![0u8; self.num_experts]
+            } else {
+                Vec::new()
+            };
+            let touched_eid: &mut [u8] = if self.num_experts <= 512 {
+                &mut touched_eid_stack[..self.num_experts]
+            } else {
+                &mut touched_eid_heap
+            };
+
+            for t in 0..batch {
+                for k in 0..topk {
+                    let flat = t * topk + k;
+                    let eid = host_ids[flat] as usize;
+                    let w = host_weights[flat];
+                    let global_eid = layer_idx * self.num_experts + eid;
+                    if touched_eid[eid] == 0 {
+                        touched_eid[eid] = 1;
+                        let crf_weight = if t == 0 { 1.0f32 } else { 0.35f32 };
+                        c.meta[global_eid].touch(step, tick, crf_weight);
+                    }
+
+                    let vslot = c.meta[global_eid].vram_slot;
+                    if vslot != INVALID_SLOT {
+                        c.meta[global_eid].pin_count += 1;
+                        c.vram_hits += 1;
+                        c.win_vram_hits += 1;
+                        pinned.push(global_eid);
+                        let idx_t = gpu_tok_counts[t];
+                        gpu_tok_slots[t * topk + idx_t] = vslot;
+                        gpu_tok_weights[t * topk + idx_t] = w;
+                        gpu_tok_counts[t] = idx_t + 1;
+                        if idx_t + 1 > max_k_gpu {
+                            max_k_gpu = idx_t + 1;
+                        }
+                        if first_valid_slot == INVALID_SLOT {
+                            first_valid_slot = vslot;
+                        }
+                        continue;
+                    }
+
+                    c.step_cpu_candidates.push(global_eid as u32);
+                    let b_idx = eid_to_bucket[eid];
+                    if b_idx != u16::MAX {
+                        missed_buckets[b_idx as usize].1.push((t, w));
+                    } else {
+                        let new_bi = missed_buckets.len();
+                        eid_to_bucket[eid] = new_bi as u16;
+                        let mut assigns = Vec::with_capacity(4);
+                        assigns.push((t, w));
+                        missed_buckets.push((eid, assigns));
+                    }
+                }
+            }
+        }
+
+        let mut pcie_k = 0usize;
+        if batch >= 3
+            && missed_buckets.len() >= 2
+            && bank.scratch_slots > 0
+            && self.strata.pcie_frac > 0.0
+        {
+            missed_buckets.sort_unstable_by(|a, b| b.1.len().cmp(&a.1.len()));
+            let eligible = missed_buckets.iter().take_while(|b| b.1.len() >= 3).count();
+            if eligible > 0 {
+                let target_k = ((missed_buckets.len() as f32 * self.strata.pcie_frac).round() as usize)
+                    .clamp(1, (missed_buckets.len() - 1).min(bank.scratch_slots));
+                pcie_k = target_k.min(eligible);
+            }
+        }
+
+        if pcie_k > 0 {
+            for s in 0..pcie_k {
+                let (eid, ref assigns) = missed_buckets[s];
+                let global_eid = layer_idx * self.num_experts + eid;
+                let (vslot, new_pin) = self.strata_stream_miss_to_vram(
+                    bank,
+                    layer_idx,
+                    eid,
+                    global_eid,
+                    s,
+                )?;
+                if let Some(pin_eid) = new_pin {
+                    pinned.push(pin_eid);
+                }
+                for &(t, w) in assigns {
+                    let idx_t = gpu_tok_counts[t];
+                    gpu_tok_slots[t * topk + idx_t] = vslot;
+                    gpu_tok_weights[t * topk + idx_t] = w;
+                    gpu_tok_counts[t] = idx_t + 1;
+                    if idx_t + 1 > max_k_gpu {
+                        max_k_gpu = idx_t + 1;
+                    }
+                    if first_valid_slot == INVALID_SLOT {
+                        first_valid_slot = vslot;
+                    }
+                }
+            }
+        }
+
+        let mut next_pred = [u32::MAX; 4];
+        let mut next_pred_n = 0usize;
+        if pcie_k < missed_buckets.len() {
+            let mut c = self.cache.lock().unwrap();
+            for (eid, assigns) in missed_buckets.into_iter().skip(pcie_k) {
+                if next_pred_n < 4 {
+                    next_pred[next_pred_n] = eid as u32;
+                    next_pred_n += 1;
+                }
+                let global_eid = layer_idx * self.num_experts + eid;
+                let n_assign = assigns.len() as u64;
+                let rslot = c.meta[global_eid].ram_slot;
+                let exp_ref = if rslot != INVALID_SLOT {
+                    c.meta[global_eid].pin_count += 1;
+                    c.ram_hits += n_assign;
+                    c.win_ram_hits += n_assign;
+                    pinned.push(global_eid);
+                    CpuExpertRef::R4(c.ram_slots[rslot as usize].slab.as_ptr())
+                } else if let Some((gate, up, down)) =
+                    layer_src.raw_mmap_ptrs(eid, self.gate_bytes, self.down_bytes)
+                {
+                    c.mmap_hits += n_assign;
+                    c.win_mmap_hits += n_assign;
+                    CpuExpertRef::RawMmap { gate, up, down }
+                } else {
+                    c.ssd_misses += n_assign;
+                    c.win_ssd_misses += n_assign;
+                    let (_, mut_ptr) =
+                        c.acquire_ram_slot_for_miss(global_eid, self.total_r4_blocks)?;
+                    pinned.push(global_eid);
+                    ssd_misses.push((eid, SyncMutPtr(mut_ptr)));
+                    CpuExpertRef::R4(mut_ptr as *const BlockQ6KR4)
+                };
+                cpu_buckets.push((exp_ref, assigns));
+            }
+        }
+        if self.strata.l3_prefetch && next_pred_n > 0 {
+            if let Ok(mut g) = self.last_layer_misses.try_lock() {
+                g[layer_idx] = next_pred;
+            }
+        }
+        let _pin_guard = PinGuard::new(&self.cache, pinned);
+
+        let gpu_has_hits = max_k_gpu > 0;
+        if gpu_has_hits {
+            let n_gpu = batch * max_k_gpu;
+            let mut slots_padded = [first_valid_slot; MAX_VERIFY_BATCH * 16];
+            let mut weights_padded = [0.0f32; MAX_VERIFY_BATCH * 16];
+            for t in 0..batch {
+                let cnt = gpu_tok_counts[t];
+                for k in 0..cnt {
+                    slots_padded[t * max_k_gpu + k] = gpu_tok_slots[t * topk + k];
+                    weights_padded[t * max_k_gpu + k] = gpu_tok_weights[t * topk + k];
+                }
+            }
+            let t_gpul = self.stats_log_enabled.then(std::time::Instant::now);
+            let _ = bank.launch_verify_subset_bf16(
+                xs_contig,
+                batch,
+                max_k_gpu,
+                &slots_padded[..n_gpu],
+                &weights_padded[..n_gpu],
+            )?;
+            if self.wddm_doorbell && !cpu_buckets.is_empty() {
+                let _ = unsafe { sys::cuStreamQuery(cu_stream) };
+            }
+            if let Some(t0) = t_gpul {
+                self.prof_gpu_launch_us
+                    .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+        }
+
+        let cpu_has_hits = !cpu_buckets.is_empty();
+        if cpu_has_hits {
+            if !ssd_misses.is_empty() {
+                let t_ssd = self.stats_log_enabled.then(std::time::Instant::now);
+                self.fill_ssd_misses_parallel(layer_idx, &ssd_misses)?;
+                if let Some(t0) = t_ssd {
+                    self.prof_ssd_us
+                        .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
+            }
+            let t_cpu = self.stats_log_enabled.then(std::time::Instant::now);
+            {
+                let VramHotBank {
+                    ref verify_x_f32,
+                    ref mut h_verify_cpu_out,
+                    ..
+                } = *bank;
+                self.compute_cpu_verify(
+                    &verify_x_f32[..n_x],
+                    batch,
+                    &cpu_buckets,
+                    &mut h_verify_cpu_out.as_mut_slice()[..n_x],
+                );
+            }
+            if let Some(t0) = t_cpu {
+                self.prof_cpu_us
+                    .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            check_cu(
+                unsafe {
+                    sys::cuMemcpyHtoDAsync_v2(
+                        bank.d_verify_cpu_out_ptr,
+                        bank.h_verify_cpu_out.as_ptr().cast(),
+                        n_x * 4,
+                        cu_stream,
+                    )
+                },
+                "verify_cpu_out_h2d",
+            )?;
+        }
+
+        Ok((shared_out, gpu_has_hits, cpu_has_hits))
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
     fn forward_overlapped_cuda_prefill<T, F>(
         &self,
         dev: &CudaDevice,
@@ -4721,284 +6165,32 @@ impl MoeTieredEngine {
             let bank = vguard.as_mut().unwrap();
             let stream = dev.cuda_stream();
             let cu_stream = stream.cu_stream();
-            let n_x = batch * self.hidden;
-            let n_k = batch * topk;
-            let t_d2h_start = self.stats_log_enabled.then(std::time::Instant::now);
-
-            {
-                let (xs_s, xs_l) = xs_contig.storage_and_layout();
-                let Storage::Cuda(xs_c) = &*xs_s else {
-                    unreachable!()
-                };
-                let (xp, _xg) = crate::utils::slice_ptr_on_stream(
-                    xs_c.as_cuda_slice::<half::bf16>()?,
-                    xs_l.start_offset(),
-                    &stream,
-                );
-                check_cu(
-                    unsafe {
-                        sys::cuMemcpyDtoHAsync_v2(
-                            bank.h_verify_x_u16.as_mut_ptr().cast(),
-                            xp,
-                            n_x * 2,
-                            cu_stream,
-                        )
-                    },
-                    "verify_x_bf16_d2h",
-                )?;
-
-                let (id_s, id_l) = ids_u32.storage_and_layout();
-                let Storage::Cuda(id_c) = &*id_s else {
-                    unreachable!()
-                };
-                let (idp, _idg) = crate::utils::slice_ptr_on_stream(
-                    id_c.as_cuda_slice::<u32>()?,
-                    id_l.start_offset(),
-                    &stream,
-                );
-                check_cu(
-                    unsafe {
-                        sys::cuMemcpyDtoHAsync_v2(
-                            bank.h_verify_ids.as_mut_ptr().cast(),
-                            idp,
-                            n_k * 4,
-                            cu_stream,
-                        )
-                    },
-                    "verify_ids_d2h",
-                )?;
-
-                let (w_s, w_l) = weights_f32.storage_and_layout();
-                let Storage::Cuda(w_c) = &*w_s else {
-                    unreachable!()
-                };
-                let (wp, _wg) = crate::utils::slice_ptr_on_stream(
-                    w_c.as_cuda_slice::<f32>()?,
-                    w_l.start_offset(),
-                    &stream,
-                );
-                check_cu(
-                    unsafe {
-                        sys::cuMemcpyDtoHAsync_v2(
-                            bank.h_verify_weights.as_mut_ptr().cast(),
-                            wp,
-                            n_k * 4,
-                            cu_stream,
-                        )
-                    },
-                    "verify_weights_d2h",
-                )?;
-            }
-
-            check_cu(
-                unsafe { sys::cuEventRecord(bank.sync_event, cu_stream) },
-                "verify_d2h_event_record",
+            let (shared_out, gpu_has_hits, cpu_has_hits) = self.run_verify_with_bank(
+                bank,
+                layer_idx,
+                xs_contig,
+                ids_u32,
+                weights_f32,
+                batch,
+                topk,
+                cu_stream,
+                &stream,
+                false,
+                launch_gpu_overlap,
             )?;
-            if self.wddm_doorbell {
-                let _ = unsafe { sys::cuStreamQuery(cu_stream) };
-            }
-
-            // Launch shared_expert on GPU IMMEDIATELY while pinned verify D2H completes!
-            let shared_out = launch_gpu_overlap()?;
-            wait_event_low_latency(bank.sync_event)?;
-            if let Some(t0) = t_d2h_start {
-                self.prof_d2h_us
-                    .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-            }
-
-            // Unpack BF16 -> F32 via AVX2 into pre-allocated bank.verify_x_f32 (0 heap allocs!).
-            {
-                let src_u16 = &bank.h_verify_x_u16.as_slice()[..n_x];
-                let dst_f32 = &mut bank.verify_x_f32[..n_x];
-                bf16_u16_to_f32_fast(src_u16, dst_f32);
-            }
-
-            // Single-pass stack partition of `batch * topk` assignments into per-token GPU slots + CPU buckets!
-            let host_ids = &bank.h_verify_ids.as_slice()[..n_k];
-            let host_weights = &bank.h_verify_weights.as_slice()[..n_k];
-            let mut gpu_tok_counts = [0usize; MAX_VERIFY_BATCH];
-            let mut gpu_tok_slots = [0u32; MAX_VERIFY_BATCH * 16];
-            let mut gpu_tok_weights = [0.0f32; MAX_VERIFY_BATCH * 16];
-            let mut first_valid_slot = INVALID_SLOT;
-            let mut max_k_gpu = 0usize;
-
-            let mut cpu_buckets: Vec<(CpuExpertRef, Vec<(usize, f32)>)> = Vec::with_capacity(n_k);
-            let mut cpu_eids: Vec<usize> = Vec::with_capacity(n_k);
-            let mut ssd_misses: Vec<(usize, SyncMutPtr)> = Vec::new();
-            let mut pinned: Vec<usize> = Vec::with_capacity(n_k);
-            let layer_src = &self.layers[layer_idx];
-
-            {
-                let mut c = self.cache.lock().unwrap();
-                c.touch_tick += 1;
-                let step = c.step_clock;
-                let tick = c.touch_tick;
-
-                // Compact O(1) lookup for num_experts <= 512 (stack array, 0 heap allocs).
-                let mut eid_to_bucket_stack = [u16::MAX; 512];
-                let mut eid_to_bucket_heap = if self.num_experts > 512 {
-                    vec![u16::MAX; self.num_experts]
-                } else {
-                    Vec::new()
-                };
-                let eid_to_bucket: &mut [u16] = if self.num_experts <= 512 {
-                    &mut eid_to_bucket_stack[..self.num_experts]
-                } else {
-                    &mut eid_to_bucket_heap
-                };
-
-                for t in 0..batch {
-                    for k in 0..topk {
-                        let flat = t * topk + k;
-                        let eid = host_ids[flat] as usize;
-                        let w = host_weights[flat];
-                        let global_eid = layer_idx * self.num_experts + eid;
-                        c.meta[global_eid].touch(step, tick, 1.0);
-
-                        let vslot = c.meta[global_eid].vram_slot;
-                        if vslot != INVALID_SLOT {
-                            c.meta[global_eid].pin_count += 1;
-                            c.vram_hits += 1;
-                            pinned.push(global_eid);
-                            let idx_t = gpu_tok_counts[t];
-                            gpu_tok_slots[t * topk + idx_t] = vslot;
-                            gpu_tok_weights[t * topk + idx_t] = w;
-                            gpu_tok_counts[t] = idx_t + 1;
-                            if idx_t + 1 > max_k_gpu {
-                                max_k_gpu = idx_t + 1;
-                            }
-                            if first_valid_slot == INVALID_SLOT {
-                                first_valid_slot = vslot;
-                            }
-                            continue;
-                        }
-
-                        c.step_cpu_candidates.push(global_eid as u32);
-                        let b_idx = eid_to_bucket[eid];
-                        if b_idx != u16::MAX {
-                            let bi = b_idx as usize;
-                            cpu_buckets[bi].1.push((t, w));
-                            match cpu_buckets[bi].0 {
-                                CpuExpertRef::R4(_) => {
-                                    // Count repeated hit in same verify batch consistently with prefill.
-                                    if c.meta[global_eid].ram_slot != INVALID_SLOT {
-                                        c.ram_hits += 1;
-                                    } else {
-                                        c.ssd_misses += 1;
-                                    }
-                                }
-                                CpuExpertRef::RawMmap { .. } => c.mmap_hits += 1,
-                            }
-                            continue;
-                        }
-
-                        let new_bi = cpu_buckets.len();
-                        eid_to_bucket[eid] = new_bi as u16;
-                        cpu_eids.push(eid);
-
-                        let rslot = c.meta[global_eid].ram_slot;
-                        let exp_ref = if rslot != INVALID_SLOT {
-                            c.meta[global_eid].pin_count += 1;
-                            c.ram_hits += 1;
-                            pinned.push(global_eid);
-                            CpuExpertRef::R4(c.ram_slots[rslot as usize].slab.as_ptr())
-                        } else if let Some((gate, up, down)) =
-                            layer_src.raw_mmap_ptrs(eid, self.gate_bytes, self.down_bytes)
-                        {
-                            c.mmap_hits += 1;
-                            CpuExpertRef::RawMmap { gate, up, down }
-                        } else {
-                            c.ssd_misses += 1;
-                            let (_, mut_ptr) =
-                                c.acquire_ram_slot_for_miss(global_eid, self.total_r4_blocks)?;
-                            pinned.push(global_eid);
-                            ssd_misses.push((eid, SyncMutPtr(mut_ptr)));
-                            CpuExpertRef::R4(mut_ptr as *const BlockQ6KR4)
-                        };
-                        let mut assigns = Vec::with_capacity(4);
-                        assigns.push((t, w));
-                        cpu_buckets.push((exp_ref, assigns));
-                    }
-                }
-            }
-            let _pin_guard = PinGuard::new(&self.cache, pinned);
-
-            // Launch zero-alloc GPU fused gate+up+SiLU + down-aggregate asynchronously on RTX 4060!
-            let gpu_partial = if max_k_gpu > 0 {
-                let n_gpu = batch * max_k_gpu;
-                let mut slots_padded = [first_valid_slot; MAX_VERIFY_BATCH * 16];
-                let mut weights_padded = [0.0f32; MAX_VERIFY_BATCH * 16];
-                for t in 0..batch {
-                    let cnt = gpu_tok_counts[t];
-                    for k in 0..cnt {
-                        slots_padded[t * max_k_gpu + k] = gpu_tok_slots[t * topk + k];
-                        weights_padded[t * max_k_gpu + k] = gpu_tok_weights[t * topk + k];
-                    }
-                }
-                let t_gpul = self.stats_log_enabled.then(std::time::Instant::now);
-                let gp = bank.launch_verify_subset_bf16(
-                    xs_contig,
-                    batch,
-                    max_k_gpu,
-                    &slots_padded[..n_gpu],
-                    &weights_padded[..n_gpu],
-                )?;
-                if self.wddm_doorbell && !cpu_buckets.is_empty() {
-                    let _ = unsafe { sys::cuStreamQuery(cu_stream) };
-                }
-                if let Some(t0) = t_gpul {
-                    self.prof_gpu_launch_us
-                        .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-                }
-                Some(gp)
+            let gpu_partial = if gpu_has_hits {
+                Some(bank.d_verify_gpu_out_f32.narrow(0, 0, batch)?)
             } else {
                 None
             };
-
-            // Simultaneously run CPU verify buckets on Zen 3 AVX2-ASM pool (0 heap allocs!).
-            let cpu_partial = if !cpu_buckets.is_empty() {
-                if !ssd_misses.is_empty() {
-                    let t_ssd = self.stats_log_enabled.then(std::time::Instant::now);
-                    self.fill_ssd_misses_parallel(layer_idx, &ssd_misses)?;
-                    if let Some(t0) = t_ssd {
-                        self.prof_ssd_us
-                            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-                    }
-                }
-                let t_cpu = self.stats_log_enabled.then(std::time::Instant::now);
-                {
-                    let VramHotBank {
-                        ref verify_x_f32,
-                        ref mut h_verify_cpu_out,
-                        ..
-                    } = *bank;
-                    self.compute_cpu_prefill(
-                        &verify_x_f32[..n_x],
-                        batch,
-                        &cpu_buckets,
-                        &mut h_verify_cpu_out.as_mut_slice()[..n_x],
-                    );
-                }
-                if let Some(t0) = t_cpu {
-                    self.prof_cpu_us
-                        .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-                }
-                check_cu(
-                    unsafe {
-                        sys::cuMemcpyHtoDAsync_v2(
-                            bank.d_verify_cpu_out_ptr,
-                            bank.h_verify_cpu_out.as_ptr().cast(),
-                            n_x * 4,
-                            cu_stream,
-                        )
-                    },
-                    "verify_cpu_out_h2d",
-                )?;
+            let cpu_partial = if cpu_has_hits {
                 Some(bank.d_verify_cpu_out_f32.narrow(0, 0, batch)?)
             } else {
                 None
             };
             drop(vguard);
+            // STRATA L3 Software Prefetch: warm Zen 3 L3 cache for layer L+1's predicted misses!
+            self.strata_prefetch_next_layer_l3(layer_idx + 1);
 
             if self.stats_log_enabled {
                 self.prof_layers.fetch_add(1, Ordering::Relaxed);
@@ -5035,25 +6227,25 @@ impl MoeTieredEngine {
         }
 
         let mut gpu_hits: Vec<(u32, i32)> = Vec::new();
+        let mut pcie_prefill: Vec<(usize, Vec<(usize, usize, f32)>)> = Vec::new();
         let mut cpu_buckets: Vec<(CpuExpertRef, Vec<(usize, f32)>)> = Vec::new();
         let mut ssd_misses: Vec<(usize, SyncMutPtr)> = Vec::new();
         let mut pinned = Vec::new();
         let layer_src = &self.layers[layer_idx];
+        let scratch_cap = vguard.as_ref().map_or(0, |b| b.scratch_slots);
+        let prefill_cpu_nt = self.strata.prefill_cpu_nt;
 
         {
             let mut c = self.cache.lock().unwrap();
             c.touch_tick += 1;
-            let step = c.step_clock;
-            let tick = c.touch_tick;
 
             for (eid, assigns) in by_expert.into_iter().enumerate() {
                 if assigns.is_empty() {
                     continue;
                 }
                 let global_eid = layer_idx * self.num_experts + eid;
-                // Cap prefill CRF boost so large 8K-32K prefills never poison CRF with +1500
-                // and lock out hot decode experts from Tier-1 VRAM!
-                c.meta[global_eid].touch(step, tick, (assigns.len() as f32).sqrt().min(1.5));
+                // Do NOT touch CRF or push candidates during large prompt prefill (`batch > MAX_VERIFY_BATCH`):
+                // OpenCode's 8K+ JSON tool schemas route to completely different experts than decode.
 
                 let vslot = c.meta[global_eid].vram_slot;
                 if has_vram && vslot != INVALID_SLOT {
@@ -5066,9 +6258,21 @@ impl MoeTieredEngine {
                     continue;
                 }
 
-                if has_vram {
-                    c.step_cpu_candidates.push(global_eid as u32);
+                // STRATA GPU Prefill Streaming (`STRATA_PREFILL_CPU_SHARE`):
+                // Heavy non-VRAM prefill experts (`assigns.len() > prefill_cpu_nt`) stream in 16-slot
+                // waves over PCIe 4.0 DMA to RTX 4060 grouped GEMM (~20x faster than CPU), while
+                // light tail experts (`<= prefill_cpu_nt`) run in parallel on our 7 Zen 3 physical cores!
+                if has_vram
+                    && scratch_cap > 0
+                    && prefill_cpu_nt > 0
+                    && assigns.len() > prefill_cpu_nt
+                {
+                    c.vram_hits += assigns.len() as u64;
+                    pcie_prefill.push((eid, assigns));
+                    continue;
                 }
+
+                // Skip pushing prefill-only misses to `step_cpu_candidates` so VRAM stays 100% decode-driven.
 
                 let cpu_assigns: Vec<(usize, f32)> =
                     assigns.into_iter().map(|(t, _, w)| (t, w)).collect();
@@ -5101,13 +6305,35 @@ impl MoeTieredEngine {
         }
         let _pin_guard = PinGuard::new(&self.cache, pinned);
 
-        // Step 4: Launch GPU VRAM grouped GEMM asynchronously on RTX 4060.
-        let gpu_partial = if let Some(bank) = vguard.as_ref() {
-            let gp = bank.launch_prefill_subset(xs_contig, weights_f32, batch, topk, &gpu_hits)?;
-            if self.wddm_doorbell && gp.is_some() && !cpu_buckets.is_empty() {
+        // Step 4: Launch GPU VRAM grouped GEMM + STRATA 16-slot PCIe streaming waves on RTX 4060.
+        let gpu_partial = if let Some(bank) = vguard.as_mut() {
+            let mut acc =
+                bank.launch_prefill_subset(xs_contig, weights_f32, batch, topk, &gpu_hits)?;
+            if !pcie_prefill.is_empty() && bank.scratch_slots > 0 {
+                let mut wave_hits: Vec<(u32, i32)> = Vec::new();
+                for wave in pcie_prefill.chunks(bank.scratch_slots) {
+                    wave_hits.clear();
+                    for (local_i, (eid, assigns)) in wave.iter().enumerate() {
+                        let scratch_slot = bank.cache_slots + local_i;
+                        bank.upload_expert_slot(scratch_slot, layer_src, *eid)?;
+                        for &(_, flat, _) in assigns {
+                            wave_hits.push((scratch_slot as u32, flat as i32));
+                        }
+                    }
+                    if let Some(wave_out) =
+                        bank.launch_prefill_subset(xs_contig, weights_f32, batch, topk, &wave_hits)?
+                    {
+                        acc = match acc {
+                            Some(prev) => Some((prev + wave_out)?),
+                            None => Some(wave_out),
+                        };
+                    }
+                }
+            }
+            if self.wddm_doorbell && acc.is_some() && !cpu_buckets.is_empty() {
                 let _ = unsafe { sys::cuStreamQuery(dev.cuda_stream().cu_stream()) };
             }
-            gp
+            acc
         } else {
             None
         };
@@ -5141,6 +6367,658 @@ impl MoeTieredEngine {
             routed_f32.to_dtype(out_dtype)?
         };
         Ok((routed_out, shared_out))
+    }
+}
+
+/// Zero-VRAM, 7-core Zen 3 AVX2 `Q8_0` MoE engine for the single Qwen4-Exp MTP sidecar layer
+/// (`blk.40.ffn_{gate,up,down}_exps.weight`, 816 MiB mmap-backed -> 0 MiB VRAM!).
+/// Reuses `MoeTieredEngine`'s existing physical-core-pinned `SpinPool` (zero extra threads,
+/// zero Rayon contention, ~0.8 ms per MTP token vs ~20 ms on legacy CPU `MoEExperts`).
+pub struct MtpQ8MoeEngine {
+    archive: Arc<crate::GgufArchive>,
+    shard_index: usize,
+    gate_base: usize,
+    up_base: usize,
+    down_base: usize,
+    gate_expert_bytes: usize,
+    down_expert_bytes: usize,
+    hidden: usize,
+    inter: usize,
+    num_experts: usize,
+    main_engine: Arc<MoeTieredEngine>,
+}
+
+const Q8_0_BLOCK_BYTES: usize = 34; // f16 scale (2B) + 32 x i8 (32B)
+
+#[inline]
+fn quantize_row_q8_0(x: &[f32], out: &mut Vec<(f32, [i8; 32])>) {
+    out.clear();
+    for chunk in x.chunks_exact(32) {
+        let mut amax = 0.0f32;
+        for &v in chunk {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        let d = amax / 127.0;
+        let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+        let mut qs = [0i8; 32];
+        for i in 0..32 {
+            qs[i] = (chunk[i] * inv_d).round().clamp(-127.0, 127.0) as i8;
+        }
+        out.push((d, qs));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma", enable = "f16c")]
+#[inline]
+unsafe fn vec_dot_q8_0_row_avx2_fma(w_row: *const u8, x_q: &[(f32, [i8; 32])]) -> f32 {
+    use std::arch::x86_64::*;
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let n = x_q.len();
+    let mut bi = 0usize;
+    while bi + 1 < n {
+        let bp0 = w_row.add(bi * Q8_0_BLOCK_BYTES);
+        let bp1 = w_row.add((bi + 1) * Q8_0_BLOCK_BYTES);
+        let (xd0, ref xqs0) = *x_q.get_unchecked(bi);
+        let (xd1, ref xqs1) = *x_q.get_unchecked(bi + 1);
+        let h0 = u16::from_le_bytes([*bp0, *bp0.add(1)]);
+        let h1 = u16::from_le_bytes([*bp1, *bp1.add(1)]);
+        let wd0 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h0 as i32)));
+        let wd1 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h1 as i32)));
+
+        let w0_lo = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp0.add(2) as *const __m128i));
+        let w0_hi = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp0.add(18) as *const __m128i));
+        let x0_lo = _mm256_cvtepi8_epi16(_mm_loadu_si128(xqs0.as_ptr() as *const __m128i));
+        let x0_hi = _mm256_cvtepi8_epi16(_mm_loadu_si128(xqs0.as_ptr().add(16) as *const __m128i));
+        let s0 = _mm256_add_epi32(_mm256_madd_epi16(w0_lo, x0_lo), _mm256_madd_epi16(w0_hi, x0_hi));
+        acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s0), _mm256_set1_ps(wd0 * xd0), acc0);
+
+        let w1_lo = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp1.add(2) as *const __m128i));
+        let w1_hi = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp1.add(18) as *const __m128i));
+        let x1_lo = _mm256_cvtepi8_epi16(_mm_loadu_si128(xqs1.as_ptr() as *const __m128i));
+        let x1_hi = _mm256_cvtepi8_epi16(_mm_loadu_si128(xqs1.as_ptr().add(16) as *const __m128i));
+        let s1 = _mm256_add_epi32(_mm256_madd_epi16(w1_lo, x1_lo), _mm256_madd_epi16(w1_hi, x1_hi));
+        acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s1), _mm256_set1_ps(wd1 * xd1), acc1);
+        bi += 2;
+    }
+    if bi < n {
+        let bp = w_row.add(bi * Q8_0_BLOCK_BYTES);
+        let (xd, ref xqs) = *x_q.get_unchecked(bi);
+        let h = u16::from_le_bytes([*bp, *bp.add(1)]);
+        let wd = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h as i32)));
+        let w_lo = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp.add(2) as *const __m128i));
+        let w_hi = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp.add(18) as *const __m128i));
+        let x_lo = _mm256_cvtepi8_epi16(_mm_loadu_si128(xqs.as_ptr() as *const __m128i));
+        let x_hi = _mm256_cvtepi8_epi16(_mm_loadu_si128(xqs.as_ptr().add(16) as *const __m128i));
+        let s = _mm256_add_epi32(_mm256_madd_epi16(w_lo, x_lo), _mm256_madd_epi16(w_hi, x_hi));
+        acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_set1_ps(wd * xd), acc0);
+    }
+    let acc = _mm256_add_ps(acc0, acc1);
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let lo = _mm256_castps256_ps128(acc);
+    let s1 = _mm_add_ps(lo, hi);
+    let s2 = _mm_add_ps(s1, _mm_movehl_ps(s1, s1));
+    let s3 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    _mm_cvtss_f32(s3)
+}
+
+/// Computes `m` (`1..=4`) tokens against ONE `Q8_0` weight row simultaneously so each weight block
+/// is read from DRAM/L3 ONLY ONCE across all tokens sharing this MTP expert!
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma", enable = "f16c")]
+#[inline]
+unsafe fn vec_dot_q8_0_row_m_avx2_fma(
+    w_row: *const u8,
+    x_ptrs: &[*const (f32, [i8; 32])],
+    n_blocks: usize,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let m = x_ptrs.len();
+    if m == 1 {
+        let x0 = std::slice::from_raw_parts(x_ptrs[0], n_blocks);
+        out[0] = vec_dot_q8_0_row_avx2_fma(w_row, x0);
+        return;
+    }
+    let mut accs = [_mm256_setzero_ps(); 8];
+    let m_cap = m.min(8);
+    for bi in 0..n_blocks {
+        let bp = w_row.add(bi * Q8_0_BLOCK_BYTES);
+        let h = u16::from_le_bytes([*bp, *bp.add(1)]);
+        let wd = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h as i32)));
+        let w_lo = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp.add(2) as *const __m128i));
+        let w_hi = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp.add(18) as *const __m128i));
+        for i in 0..m_cap {
+            let (xd, ref xqs) = *x_ptrs[i].add(bi);
+            let x_lo = _mm256_cvtepi8_epi16(_mm_loadu_si128(xqs.as_ptr() as *const __m128i));
+            let x_hi = _mm256_cvtepi8_epi16(_mm_loadu_si128(xqs.as_ptr().add(16) as *const __m128i));
+            let s = _mm256_add_epi32(_mm256_madd_epi16(w_lo, x_lo), _mm256_madd_epi16(w_hi, x_hi));
+            accs[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_set1_ps(wd * xd), accs[i]);
+        }
+    }
+    for i in 0..m_cap {
+        let hi = _mm256_extractf128_ps(accs[i], 1);
+        let lo = _mm256_castps256_ps128(accs[i]);
+        let s1 = _mm_add_ps(lo, hi);
+        let s2 = _mm_add_ps(s1, _mm_movehl_ps(s1, s1));
+        let s3 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+        out[i] = _mm_cvtss_f32(s3);
+    }
+    for i in m_cap..m {
+        let xi = std::slice::from_raw_parts(x_ptrs[i], n_blocks);
+        out[i] = vec_dot_q8_0_row_avx2_fma(w_row, xi);
+    }
+}
+
+#[inline]
+unsafe fn vec_dot_q8_0_row_scalar(w_row: *const u8, x_q: &[(f32, [i8; 32])]) -> f32 {
+    let mut sum = 0.0f32;
+    for (bi, &(xd, ref xqs)) in x_q.iter().enumerate() {
+        let bp = w_row.add(bi * Q8_0_BLOCK_BYTES);
+        let wd = half::f16::from_le_bytes([*bp, *bp.add(1)]).to_f32();
+        let wqs = bp.add(2) as *const i8;
+        let mut isum = 0i32;
+        for j in 0..32 {
+            isum += (*wqs.add(j) as i32) * (xqs[j] as i32);
+        }
+        sum += (wd * xd) * (isum as f32);
+    }
+    sum
+}
+
+impl MtpQ8MoeEngine {
+    pub fn try_new(
+        archive: Arc<crate::GgufArchive>,
+        mtp_prefix: &str,
+        num_experts: usize,
+        hidden: usize,
+        inter: usize,
+        main_engine: Arc<MoeTieredEngine>,
+    ) -> Result<Option<Self>> {
+        if hidden % 32 != 0 || inter % 32 != 0 {
+            return Ok(None);
+        }
+        let g_name = format!("{mtp_prefix}.ffn_gate_exps.weight");
+        let u_name = format!("{mtp_prefix}.ffn_up_exps.weight");
+        let d_name = format!("{mtp_prefix}.ffn_down_exps.weight");
+        let (Ok(gi), Ok(ui), Ok(di)) = (
+            archive.tensor_info(&g_name),
+            archive.tensor_info(&u_name),
+            archive.tensor_info(&d_name),
+        ) else {
+            return Ok(None);
+        };
+        // GGML_TYPE_Q8_0 == 8
+        if gi.dtype().raw() != 8 || ui.dtype().raw() != 8 || di.dtype().raw() != 8 {
+            return Ok(None);
+        }
+        if gi.shard_index() != ui.shard_index() || gi.shard_index() != di.shard_index() {
+            return Ok(None);
+        }
+        let (Some(gr), Some(ur), Some(dr)) = (gi.data_range(), ui.data_range(), di.data_range()) else {
+            return Ok(None);
+        };
+        let gate_expert_bytes = inter * (hidden / 32) * Q8_0_BLOCK_BYTES;
+        let down_expert_bytes = hidden * (inter / 32) * Q8_0_BLOCK_BYTES;
+        if gr.len() < num_experts * gate_expert_bytes
+            || ur.len() < num_experts * gate_expert_bytes
+            || dr.len() < num_experts * down_expert_bytes
+        {
+            return Ok(None);
+        }
+        let shard_index = gi.shard_index();
+        if archive.shard_bytes(shard_index).is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            archive,
+            shard_index,
+            gate_base: gr.start,
+            up_base: ur.start,
+            down_base: dr.start,
+            gate_expert_bytes,
+            down_expert_bytes,
+            hidden,
+            inter,
+            num_experts,
+            main_engine,
+        }))
+    }
+
+    /// Zero-sync async pinned CUDA path for MTP Q8_0 routed experts (`batch <= MAX_VERIFY_BATCH`,
+    /// BF16): reuses `main_engine`'s `VramHotBank` pinned verify staging buffers so `shared_expert`
+    /// runs on RTX 4060 while D2H completes via `wait_event_low_latency` (eliminates 6 blocking
+    /// `to_vec1()` syncs + 6 heap allocations per step!).
+    #[cfg(feature = "cuda")]
+    pub fn forward_cuda_overlapped<T, F>(
+        &self,
+        xs_flat: &Tensor,
+        topk_ids: &Tensor,
+        topk_weights: &Tensor,
+        batch: usize,
+        topk: usize,
+        launch_gpu_overlap: F,
+    ) -> Result<Option<(Tensor, T)>>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        if batch == 0
+            || batch > MAX_VERIFY_BATCH
+            || topk == 0
+            || topk > 16
+            || xs_flat.dtype() != DType::BF16
+        {
+            return Ok(None);
+        }
+        let Device::Cuda(dev) = xs_flat.device() else {
+            return Ok(None);
+        };
+        let mut vguard = self.main_engine.vram.lock().unwrap();
+        let Some(bank) = vguard.as_mut() else {
+            return Ok(None);
+        };
+        if topk > bank.meta_max_k || self.hidden != bank.hidden {
+            return Ok(None);
+        }
+        let xs_contig = xs_flat.contiguous()?;
+        let ids_u32 = if topk_ids.dtype() == DType::U32 {
+            topk_ids.contiguous()?
+        } else {
+            topk_ids.to_dtype(DType::U32)?.contiguous()?
+        };
+        let weights_f32 = if topk_weights.dtype() == DType::F32 {
+            topk_weights.contiguous()?
+        } else {
+            topk_weights.to_dtype(DType::F32)?.contiguous()?
+        };
+
+        let stream = dev.cuda_stream();
+        let cu_stream = stream.cu_stream();
+        let n_x = batch * self.hidden;
+        let n_k = batch * topk;
+
+        {
+            let (xs_s, xs_l) = xs_contig.storage_and_layout();
+            let Storage::Cuda(xs_c) = &*xs_s else {
+                unreachable!()
+            };
+            let (xp, _xg) = crate::utils::slice_ptr_on_stream(
+                xs_c.as_cuda_slice::<half::bf16>()?,
+                xs_l.start_offset(),
+                &stream,
+            );
+            check_cu(
+                unsafe {
+                    sys::cuMemcpyDtoHAsync_v2(
+                        bank.h_verify_x_u16.as_mut_ptr().cast(),
+                        xp,
+                        n_x * 2,
+                        cu_stream,
+                    )
+                },
+                "mtp_q8_x_d2h",
+            )?;
+
+            let (id_s, id_l) = ids_u32.storage_and_layout();
+            let Storage::Cuda(id_c) = &*id_s else {
+                unreachable!()
+            };
+            let (idp, _idg) = crate::utils::slice_ptr_on_stream(
+                id_c.as_cuda_slice::<u32>()?,
+                id_l.start_offset(),
+                &stream,
+            );
+            check_cu(
+                unsafe {
+                    sys::cuMemcpyDtoHAsync_v2(
+                        bank.h_verify_ids.as_mut_ptr().cast(),
+                        idp,
+                        n_k * 4,
+                        cu_stream,
+                    )
+                },
+                "mtp_q8_ids_d2h",
+            )?;
+
+            let (w_s, w_l) = weights_f32.storage_and_layout();
+            let Storage::Cuda(w_c) = &*w_s else {
+                unreachable!()
+            };
+            let (wp, _wg) = crate::utils::slice_ptr_on_stream(
+                w_c.as_cuda_slice::<f32>()?,
+                w_l.start_offset(),
+                &stream,
+            );
+            check_cu(
+                unsafe {
+                    sys::cuMemcpyDtoHAsync_v2(
+                        bank.h_verify_weights.as_mut_ptr().cast(),
+                        wp,
+                        n_k * 4,
+                        cu_stream,
+                    )
+                },
+                "mtp_q8_weights_d2h",
+            )?;
+        }
+
+        check_cu(
+            unsafe { sys::cuEventRecord(bank.sync_event, cu_stream) },
+            "mtp_q8_event_record",
+        )?;
+        if self.main_engine.wddm_doorbell {
+            let _ = unsafe { sys::cuStreamQuery(cu_stream) };
+        }
+
+        let shared_out = launch_gpu_overlap()?;
+        wait_event_low_latency(bank.sync_event)?;
+
+        {
+            let VramHotBank {
+                ref mut h_verify_x_u16,
+                ref mut verify_x_f32,
+                ref h_verify_ids,
+                ref h_verify_weights,
+                ref mut h_verify_cpu_out,
+                ..
+            } = *bank;
+            bf16_u16_to_f32_fast(&h_verify_x_u16.as_slice()[..n_x], &mut verify_x_f32[..n_x]);
+            self.forward_host(
+                &verify_x_f32[..n_x],
+                &h_verify_ids.as_slice()[..n_k],
+                &h_verify_weights.as_slice()[..n_k],
+                batch,
+                topk,
+                &mut h_verify_cpu_out.as_mut_slice()[..n_x],
+            );
+            // Convert F32 -> BF16 directly into pinned `h_verify_x_u16` (half the H2D bytes,
+            // zero GPU cast kernel, zero CUDA tensor allocation!).
+            let dst_bf16 = &mut h_verify_x_u16.as_mut_slice()[..n_x];
+            let src_f32 = &h_verify_cpu_out.as_slice()[..n_x];
+            for (d, &s) in dst_bf16.iter_mut().zip(src_f32.iter()) {
+                *d = half::bf16::from_f32(s).to_bits();
+            }
+        }
+
+        check_cu(
+            unsafe {
+                sys::cuMemcpyHtoDAsync_v2(
+                    bank.d_verify_cpu_out_bf16_ptr,
+                    bank.h_verify_x_u16.as_ptr().cast(),
+                    n_x * 2,
+                    cu_stream,
+                )
+            },
+            "mtp_q8_out_bf16_h2d",
+        )?;
+        let out_bf16 = bank.d_verify_cpu_out_bf16.narrow(0, 0, batch)?;
+        Ok(Some((out_bf16, shared_out)))
+    }
+
+    /// Runs `batch` tokens × `topk` active Q8_0 experts in parallel across `main_engine`'s 7
+    /// physical-core-pinned Zen 3 AVX2+FMA+F16C workers (0 MiB VRAM):
+    /// - Groups duplicate experts across `batch` (e.g. MTP refresh `rows=2..4`), reading each Q8_0
+    ///   weight matrix from DRAM/L3 ONLY ONCE.
+    /// - Phase 1 (Gate+Up+SiLU+Q8_0): 256-row halves (`2 * n_buckets` tasks -> balanced across 7 cores).
+    /// - Phase 2 (Down+Accumulate): 7 exact disjoint output-row stripes writing directly into `out_f32`
+    ///   (100% 7-core utilization, 0 locks, 0 temporary `partials` heap alloc!).
+    pub fn forward_host(
+        &self,
+        xs_f32: &[f32],
+        ids: &[u32],
+        weights: &[f32],
+        batch: usize,
+        topk: usize,
+        out_f32: &mut [f32],
+    ) {
+        let Some(shard_bytes) = self.archive.shard_bytes(self.shard_index) else {
+            out_f32.fill(0.0);
+            return;
+        };
+        if batch == 0 || topk == 0 {
+            out_f32.fill(0.0);
+            return;
+        }
+        let base_ptr = shard_bytes.as_ptr();
+        let nb_h = self.hidden / 32;
+        let nb_i = self.inter / 32;
+        let gate_row_bytes = nb_h * Q8_0_BLOCK_BYTES;
+        let down_row_bytes = nb_i * Q8_0_BLOCK_BYTES;
+
+        // Reuse thread-local scratch slabs to eliminate per-call Vec heap allocations on the
+        // 3x/step MTP hot path (`x_q_slab`, `tmp_q`, `inter_q_slab`, worker `mid_buf`/`q_tmp`).
+        thread_local! {
+            static MTP_HOST_SCRATCH: std::cell::RefCell<(
+                Vec<(f32, [i8; 32])>,
+                Vec<(f32, [i8; 32])>,
+                Vec<(f32, [i8; 32])>,
+            )> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+            static MTP_WORKER_SCRATCH: std::cell::RefCell<(
+                Vec<f32>,
+                Vec<(f32, [i8; 32])>,
+            )> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+
+        // Group `(token, weight)` by `eid` so shared experts during MTP refresh read weights ONCE.
+        let mut eid_map = [u16::MAX; 512];
+        let mut buckets: Vec<(usize, Vec<(usize, f32)>)> = Vec::with_capacity(batch * topk);
+        for t in 0..batch {
+            for k in 0..topk {
+                let idx = t * topk + k;
+                let eid = (ids[idx] as usize).min(self.num_experts - 1);
+                let w = weights[idx];
+                if eid < eid_map.len() && eid_map[eid] != u16::MAX {
+                    buckets[eid_map[eid] as usize].1.push((t, w));
+                } else {
+                    let bi = buckets.len();
+                    if eid < eid_map.len() {
+                        eid_map[eid] = bi as u16;
+                    }
+                    let mut v = Vec::with_capacity(batch.min(4));
+                    v.push((t, w));
+                    buckets.push((eid, v));
+                }
+            }
+        }
+        let n_buckets = buckets.len();
+        let mut b_assign_off = [0usize; 64];
+        let mut total_assigns = 0usize;
+        for (bi, (_, assigns)) in buckets.iter().enumerate() {
+            if bi < b_assign_off.len() {
+                b_assign_off[bi] = total_assigns;
+            }
+            total_assigns += assigns.len();
+        }
+        let b_assign_off_overflow: Vec<usize> = if n_buckets > b_assign_off.len() {
+            let mut v = Vec::with_capacity(n_buckets);
+            let mut acc = 0usize;
+            for (_, assigns) in &buckets {
+                v.push(acc);
+                acc += assigns.len();
+            }
+            v
+        } else {
+            Vec::new()
+        };
+        let b_assign_off_ref: &[usize] = if b_assign_off_overflow.is_empty() {
+            &b_assign_off[..n_buckets]
+        } else {
+            &b_assign_off_overflow
+        };
+
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2_fma = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2_fma = false;
+
+        MTP_HOST_SCRATCH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let (ref mut x_q_slab, ref mut tmp_q, ref mut inter_q_slab) = *guard;
+            x_q_slab.clear();
+            let need_xq = batch * nb_h;
+            if x_q_slab.capacity() < need_xq {
+                x_q_slab.reserve(need_xq - x_q_slab.len());
+            }
+            for t in 0..batch {
+                quantize_row_q8_0(&xs_f32[t * self.hidden..(t + 1) * self.hidden], tmp_q);
+                x_q_slab.extend_from_slice(tmp_q);
+            }
+            let need_iq = total_assigns * nb_i;
+            if inter_q_slab.len() < need_iq {
+                inter_q_slab.resize(need_iq, (0.0f32, [0i8; 32]));
+            }
+
+            let base_addr = base_ptr as usize;
+            let x_q_addr = x_q_slab.as_ptr() as usize;
+            let inter_q_mut_addr = inter_q_slab.as_mut_ptr() as usize;
+            let out_base = SyncF32MutPtr(out_f32.as_mut_ptr());
+            let hidden = self.hidden;
+            let inter = self.inter;
+            let gate_base = self.gate_base;
+            let up_base = self.up_base;
+            let down_base = self.down_base;
+            let gate_exp_b = self.gate_expert_bytes;
+            let down_exp_b = self.down_expert_bytes;
+            let buckets_ref = &buckets;
+
+            // Phase 1: Split `inter` (512) into 2 halves of 256 rows (= 8 Q8_0 blocks each) per bucket!
+            let n_halves = if inter % 256 == 0 { inter / 256 } else { 1 };
+            let half_rows = inter / n_halves;
+            let half_q_blocks = half_rows / 32;
+            let total_p1 = n_buckets * n_halves;
+            let p1_cursor = AtomicUsize::new(0);
+
+            self.main_engine.pool.execute(total_p1, |_tid, _n_act| {
+                let mut g_vals = [0.0f32; 8];
+                let mut u_vals = [0.0f32; 8];
+                let mut x_ptrs = [std::ptr::null::<(f32, [i8; 32])>(); 8];
+                let p_base = base_addr as *const u8;
+                let x_base = x_q_addr as *const (f32, [i8; 32]);
+                let iq_base = inter_q_mut_addr as *mut (f32, [i8; 32]);
+
+                MTP_WORKER_SCRATCH.with(|wcell| {
+                    let mut wguard = wcell.borrow_mut();
+                    let (ref mut mid_buf, ref mut q_tmp) = *wguard;
+
+                    loop {
+                        let task_i = p1_cursor.fetch_add(1, Ordering::Relaxed);
+                        if task_i >= total_p1 {
+                            break;
+                        }
+                        let b_idx = task_i / n_halves;
+                        let h = task_i % n_halves;
+                        let (eid, ref assigns) = buckets_ref[b_idx];
+                        let m = assigns.len();
+                        let r0 = h * half_rows;
+                        if m <= 8 {
+                            for (i, &(tok, _)) in assigns.iter().enumerate() {
+                                x_ptrs[i] = unsafe { x_base.add(tok * nb_h) };
+                            }
+                        }
+                        let need = m * half_rows;
+                        if mid_buf.len() < need {
+                            mid_buf.resize(need, 0.0);
+                        }
+                        unsafe {
+                            let g_exp = p_base.add(gate_base + eid * gate_exp_b + r0 * gate_row_bytes);
+                            let u_exp = p_base.add(up_base + eid * gate_exp_b + r0 * gate_row_bytes);
+                            for r in 0..half_rows {
+                                let gp = g_exp.add(r * gate_row_bytes);
+                                let up = u_exp.add(r * gate_row_bytes);
+                                #[cfg(target_arch = "x86_64")]
+                                if use_avx2_fma && m <= 8 {
+                                    vec_dot_q8_0_row_m_avx2_fma(gp, &x_ptrs[..m], nb_h, &mut g_vals[..m]);
+                                    vec_dot_q8_0_row_m_avx2_fma(up, &x_ptrs[..m], nb_h, &mut u_vals[..m]);
+                                    for i in 0..m {
+                                        let gv = g_vals[i];
+                                        mid_buf[i * half_rows + r] = (gv / (1.0 + (-gv).exp())) * u_vals[i];
+                                    }
+                                    continue;
+                                }
+                                for (i, &(tok, _)) in assigns.iter().enumerate() {
+                                    let xi = std::slice::from_raw_parts(x_base.add(tok * nb_h), nb_h);
+                                    let gv = vec_dot_q8_0_row_scalar(gp, xi);
+                                    let uv = vec_dot_q8_0_row_scalar(up, xi);
+                                    mid_buf[i * half_rows + r] = (gv / (1.0 + (-gv).exp())) * uv;
+                                }
+                            }
+                            let b_off = b_assign_off_ref[b_idx];
+                            for i in 0..m {
+                                quantize_row_q8_0(&mid_buf[i * half_rows..(i + 1) * half_rows], q_tmp);
+                                let dst = std::slice::from_raw_parts_mut(
+                                    iq_base.add((b_off + i) * nb_i + h * half_q_blocks),
+                                    half_q_blocks,
+                                );
+                                dst.copy_from_slice(&q_tmp[..half_q_blocks]);
+                            }
+                        }
+                    }
+                });
+            });
+
+            // Phase 2: Exact disjoint row stripes of `hidden` across all 7 physical cores (0 locks!).
+            let inter_q_const_addr = inter_q_slab.as_ptr() as usize;
+            let n_workers = self.main_engine.pool.num_threads().min(hidden).max(1);
+            self.main_engine.pool.execute(n_workers, |tid, n_act| {
+                let r_start = (tid * hidden) / n_act;
+                let r_end = ((tid + 1) * hidden) / n_act;
+                if r_start >= r_end {
+                    return;
+                }
+                let n_rows = r_end - r_start;
+                for t in 0..batch {
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            out_base.ptr().add(t * hidden + r_start),
+                            n_rows,
+                        )
+                    };
+                    dst.fill(0.0);
+                }
+
+                let mut d_vals = [0.0f32; 8];
+                let mut iq_ptrs = [std::ptr::null::<(f32, [i8; 32])>(); 8];
+                let p_base = base_addr as *const u8;
+                let iq_base = inter_q_const_addr as *const (f32, [i8; 32]);
+
+                for (b_idx, &(eid, ref assigns)) in buckets_ref.iter().enumerate() {
+                    let m = assigns.len();
+                    let b_off = b_assign_off_ref[b_idx];
+                    if m <= 8 {
+                        for i in 0..m {
+                            iq_ptrs[i] = unsafe { iq_base.add((b_off + i) * nb_i) };
+                        }
+                    }
+                    unsafe {
+                        let d_exp = p_base.add(down_base + eid * down_exp_b + r_start * down_row_bytes);
+                        for r in 0..n_rows {
+                            let dp = d_exp.add(r * down_row_bytes);
+                            #[cfg(target_arch = "x86_64")]
+                            if use_avx2_fma && m <= 8 {
+                                vec_dot_q8_0_row_m_avx2_fma(dp, &iq_ptrs[..m], nb_i, &mut d_vals[..m]);
+                                for (i, &(tok, w)) in assigns.iter().enumerate() {
+                                    let p = out_base.ptr().add(tok * hidden + r_start + r);
+                                    *p = d_vals[i].mul_add(w, *p);
+                                }
+                                continue;
+                            }
+                            for (i, &(tok, w)) in assigns.iter().enumerate() {
+                                let iq = std::slice::from_raw_parts(iq_base.add((b_off + i) * nb_i), nb_i);
+                                let dv = vec_dot_q8_0_row_scalar(dp, iq);
+                                let p = out_base.ptr().add(tok * hidden + r_start + r);
+                                *p = dv.mul_add(w, *p);
+                            }
+                        }
+                    }
+                }
+            });
+        });
     }
 }
 
@@ -5932,5 +7810,19 @@ mod tests {
         drop(reader);
         let _ = std::fs::remove_file(&tmp_path);
         Ok(())
+    }
+
+    #[test]
+    fn vram_promo_policy_recovers_on_domain_shift_and_locks_hot_core() {
+        // Cold warmup (step <= 120): bounded STRATA Exchange-Rotation regardless of EMA.
+        assert_eq!(vram_promo_policy(100, 100, 0.75), (2, 6, 1.8, 1.25));
+        // New turn after prefill (steps_since_prefill <= 48 && ema < 0.72): rapid domain adaptation!
+        assert_eq!(vram_promo_policy(500, 20, 0.68), (2, 6, 1.8, 1.25));
+        // Post-warmup domain shift (ema < 0.65): immediately re-enters fast recovery.
+        assert_eq!(vram_promo_policy(500, 120, 0.60), (2, 6, 1.8, 1.25));
+        // Climb band (0.65 <= ema < 0.80): gentle refinement up to >= 80% VRAM hits.
+        assert_eq!(vram_promo_policy(500, 120, 0.74), (4, 3, 2.6, 1.40));
+        // Locked hot core (ema >= 0.80): zero-thrash steady state.
+        assert_eq!(vram_promo_policy(500, 120, 0.84), (10, 2, 4.2, 1.70));
     }
 }

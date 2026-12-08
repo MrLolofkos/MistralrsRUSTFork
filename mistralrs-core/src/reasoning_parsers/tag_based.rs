@@ -419,7 +419,27 @@ impl TagReasoningContext {
         }
     }
 
+    pub(crate) fn force_close_think_block(&mut self) {
+        if !self.in_think_block {
+            return;
+        }
+        if !self.utf8_buffer.is_empty() {
+            let text = String::from_utf8_lossy(&self.utf8_buffer);
+            self.buffer.push_str(&text);
+            self.utf8_buffer.clear();
+        }
+        if !self.buffer.is_empty() {
+            self.accumulated_reasoning.push_str(&self.buffer);
+            self.buffer.clear();
+        }
+        self.pending_strip = false;
+        self.in_think_block = false;
+    }
+
     pub(crate) fn process_token_bytes(&mut self, bytes: &[u8], is_special: bool) {
+        if self.in_think_block && is_special && bytes == b"<tool_call>" {
+            self.force_close_think_block();
+        }
         self.recognize_open_tag = is_special || !self.native_open_tag;
         self.recognize_close_tag = is_special || !self.native_close_tag;
         self.process_bytes(bytes);

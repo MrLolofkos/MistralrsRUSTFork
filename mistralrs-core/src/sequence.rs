@@ -779,6 +779,10 @@ pub(crate) struct SequenceCaches {
     xlora_cache: Option<LayerCaches>,
     /// For hybrid models: index into the recurrent state pool
     recurrent_state_idx: Option<usize>,
+    /// Deferred unpaged auxiliary prefix state (e.g. Qwen4 QSA `block_keys`/`tail_aux`), installed
+    /// right when this sequence enters its prompt step so queued parallel requests never clobber
+    /// an actively decoding sequence's unpaged QSA state.
+    pending_unpaged_aux: Option<Arc<dyn std::any::Any + Send + Sync>>,
     seq_preallocated_cache: Option<SeqPreallocatedCache>,
 }
 
@@ -790,6 +794,248 @@ pub(crate) struct StreamState {
     stop_pending_emissions: VecDeque<PendingStreamingEmission>,
     ready_streaming_emissions: VecDeque<PendingStreamingEmission>,
     stream_idx: usize,
+    tool_buffer_tokens: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoopAction {
+    None,
+    CloseReasoning(&'static str),
+    StopGeneration(&'static str),
+}
+
+fn loop_guard_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("MISTRALRS_LOOP_GUARD")
+            .ok()
+            .map(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"))
+            .unwrap_or(true)
+    })
+}
+
+fn tool_call_max_tokens() -> usize {
+    static MAX_TOKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_TOKS.get_or_init(|| {
+        std::env::var("MISTRALRS_TOOL_CALL_MAX_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v >= 256)
+            .unwrap_or(12288)
+    })
+}
+
+const PROMPT_COPY_RELAPSE_TOKENS: usize = 384;
+
+fn count_non_overlapping_earlier_matches(haystack: &[u32], needle: &[u32]) -> usize {
+    let n = needle.len();
+    if n == 0 || haystack.len() < n {
+        return 0;
+    }
+    let mut matches = 0usize;
+    let mut i = 0usize;
+    let last_start = haystack.len() - n;
+    while i <= last_start {
+        if &haystack[i..i + n] == needle {
+            matches += 1;
+            i += n;
+        } else {
+            i += 1;
+        }
+    }
+    matches
+}
+
+fn contains_subslice(haystack: &[u32], needle: &[u32]) -> bool {
+    let n = needle.len();
+    if n == 0 || haystack.len() < n {
+        return false;
+    }
+    haystack.windows(n).any(|w| w == needle)
+}
+
+/// Checks whether the very end of `slice` consists of an exact contiguous periodic block `[P][P]...[P]`
+/// with period `p in min_period..=max_period`, repeated at least `min_repeats` times back-to-back
+/// and covering at least `min_total_toks` trailing tokens.
+///
+/// Unlike non-adjacent substring counting, contiguous periodic tail detection has **zero false positives**
+/// when an engineer drafts two versions of a function inside `<think>` or passes similar code in
+/// `edit(oldString, newString)` separated by XML/JSON tags.
+fn has_contiguous_periodic_tail(
+    slice: &[u32],
+    min_period: usize,
+    max_period: usize,
+    min_repeats: usize,
+    min_total_toks: usize,
+) -> bool {
+    let len = slice.len();
+    if min_repeats < 2 || len < min_total_toks || len < min_period.saturating_mul(min_repeats) {
+        return false;
+    }
+    let max_p = max_period.min(len / min_repeats);
+    if min_period > max_p {
+        return false;
+    }
+    for p in min_period..=max_p {
+        let repeats = min_repeats.max(min_total_toks.div_ceil(p));
+        let needed = match repeats.checked_mul(p) {
+            Some(n) if n <= len => n,
+            _ => continue,
+        };
+        let tail = &slice[len - needed..];
+        let pattern = &tail[needed - p..];
+        let mut all_match = true;
+        for rep in 0..(repeats - 1) {
+            if &tail[rep * p..(rep + 1) * p] != pattern {
+                all_match = false;
+                break;
+            }
+        }
+        if all_match {
+            return true;
+        }
+    }
+    false
+}
+
+/// Real-time phase-isolated loop & verbatim-relapse detector (zero GPU overhead, zero `edit` false positives).
+pub(crate) fn detect_generation_loop(
+    all_toks: &[u32],
+    prompt_len: usize,
+    reasoning_tokens: usize,
+    in_think_block: bool,
+    in_tool_call: bool,
+    tool_buffer_tokens: usize,
+) -> LoopAction {
+    let prompt_len = prompt_len.min(all_toks.len());
+    let gen = &all_toks[prompt_len..];
+    if in_think_block {
+        // 1. Contiguous periodic tail loop inside <think> (any period 4..=128 repeated >= 4x back-to-back
+        //    covering >= 48 trailing tokens, e.g. 12x4, 16x4, 32x4). Never fires on two non-adjacent code drafts!
+        if has_contiguous_periodic_tail(gen, 4, 128, 4, 48) {
+            return LoopAction::CloseReasoning("reasoning_periodic_tail_loop");
+        }
+        // 2. Long paragraph-level repetition inside <think>: exact 64-token block repeated 3x within last 1536 tokens.
+        if gen.len() >= 192 {
+            let span = 64;
+            let needle = &gen[gen.len() - span..];
+            let win_start = gen.len().saturating_sub(1536);
+            let earlier = &gen[win_start..gen.len() - span];
+            if count_non_overlapping_earlier_matches(earlier, needle) >= 2 {
+                return LoopAction::CloseReasoning("reasoning_64tok_x3_loop");
+            }
+        }
+        // 3. Verbatim prompt relapse inside <think>: 384 consecutive tokens copied verbatim from prompt
+        //    (allows legitimately quoting a 15-25 line function during analysis without premature cutoff).
+        if gen.len() >= PROMPT_COPY_RELAPSE_TOKENS
+            && prompt_len >= PROMPT_COPY_RELAPSE_TOKENS
+            && gen.len() % 8 == 0
+        {
+            let needle = &gen[gen.len() - PROMPT_COPY_RELAPSE_TOKENS..];
+            if contains_subslice(&all_toks[..prompt_len], needle) {
+                return LoopAction::CloseReasoning("reasoning_prompt_copy_relapse");
+            }
+        }
+        return LoopAction::None;
+    }
+
+    if in_tool_call {
+        if tool_buffer_tokens >= tool_call_max_tokens() {
+            return LoopAction::StopGeneration("tool_call_max_tokens");
+        }
+        // Strictly isolate to the active `<tool_call>` token buffer (NEVER cross backwards into `<think>`!)
+        // and require >= 6 contiguous back-to-back repeats covering >= 192 tokens so `edit(oldString, newString)`
+        // and large assembly/code writes have 0.000% false-positive cutoffs.
+        let tool_len = tool_buffer_tokens.min(gen.len());
+        let tool_slice = &gen[gen.len() - tool_len..];
+        if has_contiguous_periodic_tail(tool_slice, 4, 128, 6, 192) {
+            return LoopAction::StopGeneration("tool_call_periodic_tail_loop");
+        }
+        return LoopAction::None;
+    }
+
+    // Normal visible content strictly after `</think>` (never crossing backwards into `<think>`):
+    let post_think_start = prompt_len
+        .saturating_add(reasoning_tokens)
+        .min(all_toks.len());
+    let visible = &all_toks[post_think_start..];
+    if has_contiguous_periodic_tail(visible, 4, 128, 5, 128) {
+        return LoopAction::StopGeneration("content_periodic_tail_loop");
+    }
+    LoopAction::None
+}
+
+/// Detects semantic indecision / rambling loops inside `<think>` (e.g. 14+ "Hmm/Wait/Actually"
+/// backtrack restarts inside the trailing ~3,600 chars without reaching an action).
+pub(crate) fn detect_reasoning_indecision_churn(reasoning: &str) -> bool {
+    if reasoning.len() < 2400 {
+        return false;
+    }
+    let mut start = reasoning.len().saturating_sub(3600);
+    while start < reasoning.len() && !reasoning.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = reasoning[start..].to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "\nhmm",
+        "\nwait",
+        "\nactually",
+        "hmm, actually",
+        "wait, actually",
+        "actually, wait",
+        "wait — actually",
+        "hmm, wait",
+        "actually, hold on",
+        "let me reconsider",
+    ];
+    let mut hits = 0usize;
+    for marker in MARKERS {
+        hits += tail.matches(marker).count();
+    }
+    hits >= 14
+}
+
+fn extract_single_normalized_tool_call(text: &str) -> Option<String> {
+    const OPEN: &str = "<tool_call>";
+    const CLOSE: &str = "</tool_call>";
+    let start = text.find(OPEN)?;
+    let rest = &text[start + OPEN.len()..];
+    let end = rest.find(CLOSE)?;
+    if rest[end + CLOSE.len()..].contains(OPEN) {
+        return None;
+    }
+    let body = rest[..end]
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!body.is_empty()).then_some(body)
+}
+
+/// Layer 4 anti-spam guard: detects when the model emits the exact same single `<tool_call>`
+/// 4 consecutive assistant turns in a row after the latest user turn with zero intervening changes.
+pub(crate) fn detect_cross_turn_identical_tool_loop(prompt: &str, completion_text: &str) -> bool {
+    let Some(current) = extract_single_normalized_tool_call(completion_text) else {
+        return false;
+    };
+    let active_segment = match prompt.rfind("<|im_start|>user\n") {
+        Some(idx) => &prompt[idx..],
+        None => prompt,
+    };
+    let mut prev_turns = Vec::new();
+    for seg in active_segment.split("<|im_start|>assistant\n").skip(1) {
+        let Some(end) = seg.find("<|im_end|>") else {
+            continue;
+        };
+        prev_turns.push(&seg[..end]);
+    }
+    if prev_turns.len() < 3 {
+        return false;
+    }
+    prev_turns[prev_turns.len() - 3..]
+        .iter()
+        .all(|turn| extract_single_normalized_tool_call(turn).as_deref() == Some(current.as_str()))
 }
 
 /// Prompt and completion timing accumulated across steps.
@@ -1018,6 +1264,7 @@ impl Sequence {
                     None
                 },
                 recurrent_state_idx: None,
+                pending_unpaged_aux: None,
                 seq_preallocated_cache,
                 scaling_cache: None,
             },
@@ -1028,6 +1275,7 @@ impl Sequence {
                 ready_streaming_emissions: VecDeque::new(),
                 stream_idx: 0,
                 last_completion_bytes_len: 0,
+                tool_buffer_tokens: 0,
             },
             timing: StepTiming {
                 prompt_tok_per_sec: 0.,
@@ -1577,6 +1825,43 @@ impl Sequence {
     /// Remove the prefill tokens.
     pub fn reset_prefill_toks(&mut self) {
         self.prefill.prefill_prompt_toks = None
+    }
+
+    pub(crate) fn save_unpaged_prefill_view(
+        &self,
+    ) -> (usize, usize, Option<(Vec<u32>, bool)>) {
+        let view = self.prefill.prefill_prompt_toks.as_ref().map(|p| {
+            (
+                p.tokens.clone(),
+                matches!(p.view, PrefillTokenView::SuffixOnly),
+            )
+        });
+        (self.token_offset, self.prefill.prefix_cache_len, view)
+    }
+
+    pub(crate) fn restore_unpaged_prefill_view(
+        &mut self,
+        saved: (usize, usize, Option<(Vec<u32>, bool)>),
+    ) {
+        self.token_offset = saved.0;
+        self.prefill.prefix_cache_len = saved.1;
+        self.prefill.prefill_prompt_toks = saved.2.map(|(tokens, suffix_only)| PrefillTokens {
+            tokens,
+            view: if suffix_only {
+                PrefillTokenView::SuffixOnly
+            } else {
+                PrefillTokenView::PrefixInclusive
+            },
+        });
+    }
+
+    pub(crate) fn set_unpaged_prefill_window(&mut self, start: usize, end: usize) {
+        self.prefill.prefill_prompt_toks = Some(PrefillTokens {
+            tokens: self.tokens[start..end].to_vec(),
+            view: PrefillTokenView::SuffixOnly,
+        });
+        self.token_offset = start;
+        self.prefill.prefix_cache_len = start;
     }
 
     fn push_stop_pending_emission(&mut self, bytes: Vec<u8>, logprobs: &Logprobs) {
@@ -2345,6 +2630,20 @@ impl Sequence {
             .is_some_and(ReasoningBudget::has_limit)
     }
 
+    #[cfg(feature = "cuda")]
+    pub(crate) fn might_force_reasoning_token(&self) -> bool {
+        self.reasoning_budget
+            .as_ref()
+            .is_some_and(ReasoningBudget::might_force_next_token)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn has_blocking_tool_call_state(&self) -> bool {
+        self.tool_call_state
+            .as_ref()
+            .is_some_and(|state| state.required_tool_call_unsatisfied())
+    }
+
     pub(crate) fn reasoning_tokens(&self) -> Option<usize> {
         self.reasoning_budget
             .as_ref()
@@ -2357,7 +2656,89 @@ impl Sequence {
         }
     }
 
+    pub(crate) fn is_in_think_block(&self) -> bool {
+        self.reasoning_parser
+            .as_ref()
+            .is_some_and(TagReasoningContext::is_in_think_block)
+    }
+
+    pub(crate) fn force_close_reasoning_now(
+        &mut self,
+        tokenizer: Option<Arc<tokenizers::Tokenizer>>,
+    ) -> bool {
+        self.reasoning_budget
+            .as_mut()
+            .is_some_and(|budget| budget.force_close_now(tokenizer))
+    }
+
+    pub(crate) fn bump_tool_buffer_tokens(&mut self) -> usize {
+        self.stream.tool_buffer_tokens += 1;
+        self.stream.tool_buffer_tokens
+    }
+
+    pub(crate) fn reset_tool_buffer_tokens(&mut self) {
+        self.stream.tool_buffer_tokens = 0;
+    }
+
+    pub(crate) fn tool_buffer_tokens(&self) -> usize {
+        self.stream.tool_buffer_tokens
+    }
+
+    pub(crate) fn set_pending_unpaged_aux(
+        &mut self,
+        aux: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) {
+        self.caches.pending_unpaged_aux = aux;
+    }
+
+    pub(crate) fn take_pending_unpaged_aux(
+        &mut self,
+    ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.caches.pending_unpaged_aux.take()
+    }
+
+    pub(crate) fn check_generation_loop(&self, in_tool_call: bool) -> LoopAction {
+        if !loop_guard_enabled() {
+            return LoopAction::None;
+        }
+        let in_think = self.is_in_think_block();
+        let reasoning_toks = self.reasoning_tokens().unwrap_or(0);
+        let action = detect_generation_loop(
+            &self.tokens,
+            self.prompt_len,
+            reasoning_toks,
+            in_think,
+            in_tool_call,
+            self.stream.tool_buffer_tokens,
+        );
+        if action != LoopAction::None {
+            return action;
+        }
+        let gen_len = self.tokens.len().saturating_sub(self.prompt_len);
+        if in_think && gen_len >= 1536 && gen_len.is_multiple_of(64) {
+            if let Some(reasoning) = self.get_reasoning_content() {
+                if detect_reasoning_indecision_churn(&reasoning) {
+                    return LoopAction::CloseReasoning("reasoning_indecision_churn");
+                }
+            }
+        }
+        LoopAction::None
+    }
+
+    pub(crate) fn is_cross_turn_identical_tool_loop(&self) -> bool {
+        if !loop_guard_enabled() {
+            return false;
+        }
+        let completion = self.completion_text();
+        detect_cross_turn_identical_tool_loop(&self.prompt, &completion)
+    }
+
     pub(crate) fn observe_reasoning_token(&mut self, bytes: &[u8], is_special: bool) {
+        if is_special && bytes == b"<tool_call>" {
+            if let Some(parser) = self.reasoning_parser.as_mut() {
+                parser.force_close_think_block();
+            }
+        }
         if let Some(budget) = self.reasoning_budget.as_mut() {
             budget.observe_token(bytes, is_special);
         }

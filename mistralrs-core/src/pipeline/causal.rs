@@ -1662,6 +1662,7 @@ impl<M: CausalModel + ?Sized> Pipeline for CausalPipeline<M> {
         }
         if matches!(config, crate::speculative::SpeculativeConfig::Mtp(_))
             && self.get_metadata().cache_engine.is_none()
+            && !self.model.supports_contiguous_mtp()
         {
             candle_core::bail!(
                 "MTP speculative decoding currently requires PagedAttention for this pipeline."

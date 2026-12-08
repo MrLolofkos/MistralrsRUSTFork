@@ -1376,3 +1376,154 @@ fn non_chunk_media_accessors_preserve_full_media() {
     assert_eq!(seq.video_hashes().unwrap().len(), 1);
     assert_eq!(seq.take_videos().unwrap().len(), 1);
 }
+
+#[test]
+fn loop_guard_breaks_reasoning_and_tool_loops_without_false_positives() {
+    // 1. Normal varied reasoning + code: must NEVER trigger.
+    let prompt: Vec<u32> = (1000..1600).collect();
+    let mut normal = prompt.clone();
+    normal.extend(2000..2400);
+    assert_eq!(
+        detect_generation_loop(&normal, prompt.len(), 0, true, false, 0),
+        LoopAction::None
+    );
+    assert_eq!(
+        detect_generation_loop(&normal, prompt.len(), 200, false, true, 200),
+        LoopAction::None
+    );
+    assert_eq!(
+        detect_generation_loop(&normal, prompt.len(), 200, false, false, 0),
+        LoopAction::None
+    );
+
+    // 2. Regression test for MSG #009 (`edit` tool call + two assembly drafts inside `<think>`):
+    //    - `<think>` drafts `vm_prints:` twice (sharing 48 tokens with 30 tokens of prose in between)
+    //    - `<tool_call>` `<function=edit>` emits `<parameter=oldString>` + `<parameter=newString>`
+    //      each containing that same 48-token `vm_prints:` block (4 occurrences across full output!).
+    //    Must NEVER false-positively trigger CloseReasoning or StopGeneration!
+    let vm_prints_block: Vec<u32> = (5000..5048).collect();
+    let mut msg009 = prompt.clone();
+    // Draft 1 inside <think>
+    msg009.extend(3000..3040);
+    msg009.extend_from_slice(&vm_prints_block);
+    // Commentary between Draft 1 and Draft 2 inside <think>
+    msg009.extend(3100..3145);
+    // Draft 2 inside <think> -> must NOT cut <think>!
+    msg009.extend_from_slice(&vm_prints_block);
+    assert_eq!(
+        detect_generation_loop(&msg009, prompt.len(), 0, true, false, 0),
+        LoopAction::None
+    );
+    let reasoning_len = msg009.len() - prompt.len();
+    // Close </think>, emit short Russian commentary + <tool_call><function=edit><parameter=oldString>
+    let tool_start = msg009.len();
+    msg009.extend(4000..4025);
+    msg009.extend_from_slice(&vm_prints_block);
+    // </parameter><parameter=newString>
+    msg009.extend(4100..4112);
+    msg009.extend_from_slice(&vm_prints_block);
+    let tool_buf_len = msg009.len() - tool_start;
+    assert_eq!(
+        detect_generation_loop(&msg009, prompt.len(), reasoning_len, false, true, tool_buf_len),
+        LoopAction::None
+    );
+
+    // 3. Contiguous 16-token x4 periodic tail loop inside <think> -> CloseReasoning.
+    let mut think_16 = prompt.clone();
+    let span16: Vec<u32> = (10..26).collect();
+    for _ in 0..4 {
+        think_16.extend_from_slice(&span16);
+    }
+    assert_eq!(
+        detect_generation_loop(&think_16, prompt.len(), 0, true, false, 0),
+        LoopAction::CloseReasoning("reasoning_periodic_tail_loop")
+    );
+
+    // 4. Long 64-token paragraph repeated 3x inside <think> -> CloseReasoning.
+    let mut think_64 = prompt.clone();
+    let span64: Vec<u32> = (100..164).collect();
+    think_64.extend_from_slice(&span64);
+    think_64.extend(600..620);
+    think_64.extend_from_slice(&span64);
+    think_64.extend(700..720);
+    think_64.extend_from_slice(&span64);
+    assert_eq!(
+        detect_generation_loop(&think_64, prompt.len(), 0, true, false, 0),
+        LoopAction::CloseReasoning("reasoning_64tok_x3_loop")
+    );
+
+    // 5. Short 128-token prompt quote inside <think> is allowed (LoopAction::None),
+    //    whereas a 384-token verbatim prompt copy relapse triggers CloseReasoning (and never inside <tool_call>).
+    let mut short_quote = prompt.clone();
+    short_quote.extend_from_slice(&prompt[20..148]);
+    assert_eq!(
+        detect_generation_loop(&short_quote, prompt.len(), 0, true, false, 0),
+        LoopAction::None
+    );
+    let mut prompt_copy = prompt.clone();
+    prompt_copy.extend_from_slice(&prompt[20..404]);
+    assert_eq!(
+        detect_generation_loop(&prompt_copy, prompt.len(), 0, true, false, 0),
+        LoopAction::CloseReasoning("reasoning_prompt_copy_relapse")
+    );
+    assert_eq!(
+        detect_generation_loop(&prompt_copy, prompt.len(), 0, false, true, 384),
+        LoopAction::None
+    );
+
+    // 6. Contiguous 32-token x6 runaway loop strictly inside <tool_call> -> StopGeneration.
+    let mut tool_loop = prompt.clone();
+    let span32: Vec<u32> = (300..332).collect();
+    for _ in 0..6 {
+        tool_loop.extend_from_slice(&span32);
+    }
+    assert_eq!(
+        detect_generation_loop(&tool_loop, prompt.len(), 0, false, true, 192),
+        LoopAction::StopGeneration("tool_call_periodic_tail_loop")
+    );
+
+    // 7. Hard cap on tool_buffer_tokens -> StopGeneration.
+    assert_eq!(
+        detect_generation_loop(&normal, prompt.len(), 0, false, true, 12288),
+        LoopAction::StopGeneration("tool_call_max_tokens")
+    );
+}
+
+#[test]
+fn loop_guard_detects_indecision_churn_and_cross_turn_tool_spam() {
+    // Normal focused reasoning should NEVER trigger indecision churn.
+    let healthy = "Step 1: inspect ml64 errors.\nStep 2: remove colon on data labels.\n".repeat(60);
+    assert!(!detect_reasoning_indecision_churn(&healthy));
+
+    // Semantic rambling / backtracking spiral ("Hmm, actually... Wait, actually...") -> triggers!
+    let rambling = "Hmm, actually maybe ADDR3232?\nWait, actually no, let me reconsider.\nActually, wait — maybe the root cause is something else.\n".repeat(25);
+    assert!(detect_reasoning_indecision_churn(&rambling));
+
+    // Cross-turn identical tool-call spam: 3 identical consecutive turns + 4th identical -> triggers!
+    let tc = "<tool_call>\n<function=shell>\n<parameter=command>\ncmd /c build.bat\n</parameter>\n</function>\n</tool_call>";
+    let prompt_3x = format!(
+        "<|im_start|>user\nFix build<|im_end|>\n\
+         <|im_start|>assistant\n<think>a</think>{tc}<|im_end|>\n\
+         <|im_start|>tool\nerr<|im_end|>\n\
+         <|im_start|>assistant\n<think>b</think>{tc}<|im_end|>\n\
+         <|im_start|>tool\nerr<|im_end|>\n\
+         <|im_start|>assistant\n<think>c</think>{tc}<|im_end|>\n\
+         <|im_start|>tool\nerr<|im_end|>\n\
+         <|im_start|>assistant\n<think>"
+    );
+    assert!(detect_cross_turn_identical_tool_loop(&prompt_3x, &format!("ok</think>{tc}")));
+
+    // Intervening edit breaks the consecutive streak -> must NOT trigger!
+    let edit_tc = "<tool_call>\n<function=edit>\n<parameter=path>\na.asm\n</parameter>\n</function>\n</tool_call>";
+    let prompt_with_edit = format!(
+        "<|im_start|>user\nFix build<|im_end|>\n\
+         <|im_start|>assistant\n<think>a</think>{tc}<|im_end|>\n\
+         <|im_start|>tool\nerr<|im_end|>\n\
+         <|im_start|>assistant\n<think>b</think>{edit_tc}<|im_end|>\n\
+         <|im_start|>tool\nok<|im_end|>\n\
+         <|im_start|>assistant\n<think>c</think>{tc}<|im_end|>\n\
+         <|im_start|>tool\nerr<|im_end|>\n\
+         <|im_start|>assistant\n<think>"
+    );
+    assert!(!detect_cross_turn_identical_tool_loop(&prompt_with_edit, &format!("ok</think>{tc}")));
+}

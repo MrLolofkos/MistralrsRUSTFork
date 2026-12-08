@@ -29,6 +29,7 @@ use super::qsa::QsaLayerUnpagedSnapshot;
 #[cfg(feature = "cuda")]
 struct Qwen4ExpUnpagedAuxSnapshot {
     layers: Vec<(usize, QsaLayerUnpagedSnapshot)>,
+    mtp: Option<super::mtp::MtpContiguousSnapshot>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +113,7 @@ pub(super) struct SparseMoeBlock {
     gate: Linear,
     experts: Option<MoEExperts>,
     tiered: Option<(Arc<MoeTieredEngine>, usize)>,
+    mtp_q8: Option<Arc<mistralrs_quant::MtpQ8MoeEngine>>,
     expert_device: Device,
     shared_expert: layers::Mlp,
     shared_expert_gate: Linear,
@@ -127,7 +129,7 @@ impl SparseMoeBlock {
         loading_isq: bool,
         comm: &Arc<mistralrs_quant::Comm>,
     ) -> Result<Self> {
-        Self::new_with_tiered(cfg, vb, devices, loading_isq, comm, None)
+        Self::new_inner(cfg, vb, devices, loading_isq, comm, None, None)
     }
 
     pub(super) fn new_with_tiered(
@@ -138,12 +140,36 @@ impl SparseMoeBlock {
         comm: &Arc<mistralrs_quant::Comm>,
         tiered: Option<(Arc<MoeTieredEngine>, usize)>,
     ) -> Result<Self> {
+        Self::new_inner(cfg, vb, devices, loading_isq, comm, tiered, None)
+    }
+
+    pub(super) fn new_with_mtp_q8(
+        cfg: &TextConfig,
+        vb: ShardedVarBuilder,
+        devices: SparseMoeDevices,
+        loading_isq: bool,
+        comm: &Arc<mistralrs_quant::Comm>,
+        mtp_q8: Arc<mistralrs_quant::MtpQ8MoeEngine>,
+    ) -> Result<Self> {
+        Self::new_inner(cfg, vb, devices, loading_isq, comm, None, Some(mtp_q8))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        cfg: &TextConfig,
+        vb: ShardedVarBuilder,
+        devices: SparseMoeDevices,
+        loading_isq: bool,
+        comm: &Arc<mistralrs_quant::Comm>,
+        tiered: Option<(Arc<MoeTieredEngine>, usize)>,
+        mtp_q8: Option<Arc<mistralrs_quant::MtpQ8MoeEngine>>,
+    ) -> Result<Self> {
         let gate = layers::linear_no_bias(
             cfg.hidden_size,
             cfg.num_experts,
             vb.pp("gate").set_device(devices.layer.clone()),
         )?;
-        let experts = if tiered.is_some() {
+        let experts = if tiered.is_some() || mtp_q8.is_some() {
             None
         } else {
             Some(MoEExperts::new(
@@ -180,6 +206,7 @@ impl SparseMoeBlock {
             gate,
             experts,
             tiered,
+            mtp_q8,
             expert_device: devices.experts,
             shared_expert,
             shared_expert_gate,
@@ -260,6 +287,66 @@ impl SparseMoeBlock {
             let shared_gate = crate::layers::router_linear(&self.shared_expert_gate, &xs_flat)?
                 .reshape((b_size, seq_len, 1))?;
             let shared_out = self.shared_expert.forward(xs)?;
+            return crate::layers::sigmoid_gated_add(&y, &shared_out, &shared_gate);
+        }
+
+        if let Some(mtp_q8) = &self.mtp_q8 {
+            let batch_flat = b_size * seq_len;
+            #[cfg(feature = "cuda")]
+            if xs.device().is_cuda() {
+                if let Some((y_flat, (shared_out, shared_gate))) = mtp_q8.forward_cuda_overlapped(
+                    &xs_flat,
+                    &topk.indices,
+                    &topk.values,
+                    batch_flat,
+                    self.num_experts_per_tok,
+                    || {
+                        let shared_gate =
+                            crate::layers::router_linear(&self.shared_expert_gate, &xs_flat)?
+                                .reshape((b_size, seq_len, 1))?;
+                        let shared_out = self.shared_expert.forward(xs)?;
+                        Ok((shared_out, shared_gate))
+                    },
+                )? {
+                    let y = y_flat.reshape((b_size, seq_len, hidden_dim))?;
+                    return crate::layers::sigmoid_gated_add(&y, &shared_out, &shared_gate);
+                }
+            }
+            // Fallback for batch > MAX_VERIFY_BATCH (e.g. prompt prefill) or CPU.
+            let shared_gate = crate::layers::router_linear(&self.shared_expert_gate, &xs_flat)?
+                .reshape((b_size, seq_len, 1))?;
+            let shared_out = self.shared_expert.forward(xs)?;
+            let x_host = xs_flat
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let ids_host = if topk.indices.dtype() == DType::U32 {
+                topk.indices.flatten_all()?.to_vec1::<u32>()?
+            } else {
+                topk.indices
+                    .to_dtype(DType::U32)?
+                    .flatten_all()?
+                    .to_vec1::<u32>()?
+            };
+            let w_host = if topk.values.dtype() == DType::F32 {
+                topk.values.flatten_all()?.to_vec1::<f32>()?
+            } else {
+                topk.values
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?
+            };
+            let mut out_host = vec![0.0f32; batch_flat * hidden_dim];
+            mtp_q8.forward_host(
+                &x_host,
+                &ids_host,
+                &w_host,
+                batch_flat,
+                self.num_experts_per_tok,
+                &mut out_host,
+            );
+            let y = Tensor::from_vec(out_host, (b_size, seq_len, hidden_dim), xs.device())?
+                .to_dtype(xs.dtype())?;
             return crate::layers::sigmoid_gated_add(&y, &shared_out, &shared_gate);
         }
 
@@ -1228,6 +1315,135 @@ mod decode_graphs {
             }
         }
     }
+
+    /// Stateless per-layer CUDA Graphs for fixed-shape multi-token MTP verify (`batch == 1, seq_len == 2..=8`).
+    /// Fuses `PostMoE(i-1) + attn_hc`, `attn_hc.combine + mlp_hc + router_topk`, `shared_expert`,
+    /// and `PostMoE(last)` while keeping `PLE`, `GDN TransitionLog`, and `QSA` 100% untouched!
+    #[derive(Default)]
+    pub(super) struct LayerVerifyGraphs {
+        pub post_moe_to_attn: Option<CudaGraphHandle>,
+        pub post_moe_only: Option<CudaGraphHandle>,
+        pub attn_hc_only: Option<CudaGraphHandle>,
+        pub post_mixer_router: Option<CudaGraphHandle>,
+        pub shared_expert: Option<CudaGraphHandle>,
+    }
+
+    pub(super) struct VerifyGraphScratch {
+        pub seq_len: usize,
+        pub v_res_in: Tensor,
+        pub v_xn_in: Tensor,
+        pub v_res_mid: Tensor,
+        pub v_cos: Tensor,
+        pub v_sin: Tensor,
+        pub v_attn_h: Tensor,
+        pub v_attn_out: Tensor,
+        pub v_attn_inject: Tensor,
+        pub v_qsa_q: Tensor,
+        pub v_qsa_k: Tensor,
+        pub v_qsa_v: Tensor,
+        pub v_qsa_gate: Tensor,
+        pub v_qsa_idx_q: Tensor,
+        pub v_qsa_raw_k: Tensor,
+        pub v_qsa_y: Tensor,
+        pub v_qsa_y_ptr: u64,
+        pub v_mlp_h: Tensor,
+        pub v_mlp_h_flat: Tensor,
+        pub v_mlp_inject: Tensor,
+        pub v_topk_ids: Tensor,
+        pub v_topk_weights: Tensor,
+        pub v_shared_out: Tensor,
+        pub v_shared_gate: Tensor,
+        pub d_gpu_partial: Tensor,
+        pub d_cpu_partial: Tensor,
+        pub d_gpu_partial_ptr: u64,
+        pub d_cpu_partial_ptr: u64,
+        pub d_verify_d2h_pack_ptr: u64,
+    }
+
+    impl VerifyGraphScratch {
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn new(
+            device: &Device,
+            stream: &Arc<CudaStream>,
+            dtype: DType,
+            seq_len: usize,
+            hc: usize,
+            hidden: usize,
+            topk: usize,
+            half_rot: usize,
+            qsa_dims: (usize, usize, usize, usize, usize),
+            d_gpu_partial: Tensor,
+            d_cpu_partial: Tensor,
+            d_verify_d2h_pack_ptr: u64,
+        ) -> Result<Self> {
+            let hc_hidden = hc * hidden;
+            let (num_heads, num_kv_heads, head_dim, qsa_n_heads, qsa_head_dim) = qsa_dims;
+            let v_mlp_h = Tensor::zeros((1, seq_len, hidden), dtype, device)?;
+            let v_mlp_h_flat = v_mlp_h.reshape((seq_len, hidden))?;
+            let v_qsa_y = Tensor::zeros((1, seq_len, num_heads * head_dim), dtype, device)?;
+            let v_qsa_y_ptr = tensor_cuda_ptr_bytes(&v_qsa_y, stream)?.0;
+            let d_gpu_partial_ptr = tensor_cuda_ptr_bytes(&d_gpu_partial, stream)?.0;
+            let d_cpu_partial_ptr = tensor_cuda_ptr_bytes(&d_cpu_partial, stream)?.0;
+            Ok(Self {
+                seq_len,
+                v_res_in: Tensor::zeros((1, seq_len, hc_hidden), dtype, device)?,
+                v_xn_in: Tensor::zeros((1, seq_len, hc_hidden), dtype, device)?,
+                v_res_mid: Tensor::zeros((1, seq_len, hc_hidden), dtype, device)?,
+                v_cos: Tensor::zeros((1, seq_len, half_rot), dtype, device)?,
+                v_sin: Tensor::zeros((1, seq_len, half_rot), dtype, device)?,
+                v_attn_h: Tensor::zeros((1, seq_len, hidden), dtype, device)?,
+                v_attn_out: Tensor::zeros((1, seq_len, hidden), dtype, device)?,
+                v_attn_inject: Tensor::zeros((1, seq_len, hc), dtype, device)?,
+                v_qsa_q: Tensor::zeros((1, num_heads, seq_len, head_dim), dtype, device)?,
+                v_qsa_k: Tensor::zeros((1, num_kv_heads, seq_len, head_dim), dtype, device)?,
+                v_qsa_v: Tensor::zeros((1, seq_len, num_kv_heads, head_dim), dtype, device)?,
+                v_qsa_gate: Tensor::zeros((1, seq_len, num_heads * head_dim), dtype, device)?,
+                v_qsa_idx_q: Tensor::zeros((1, seq_len, qsa_n_heads, qsa_head_dim), dtype, device)?,
+                v_qsa_raw_k: Tensor::zeros((1, seq_len, qsa_head_dim), dtype, device)?,
+                v_qsa_y,
+                v_qsa_y_ptr,
+                v_mlp_h,
+                v_mlp_h_flat,
+                v_mlp_inject: Tensor::zeros((1, seq_len, hc), dtype, device)?,
+                v_topk_ids: Tensor::zeros((seq_len, topk), DType::U32, device)?,
+                v_topk_weights: Tensor::zeros((seq_len, topk), DType::F32, device)?,
+                v_shared_out: Tensor::zeros((1, seq_len, hidden), dtype, device)?,
+                v_shared_gate: Tensor::zeros((1, seq_len, 1), dtype, device)?,
+                d_gpu_partial,
+                d_cpu_partial,
+                d_gpu_partial_ptr,
+                d_cpu_partial_ptr,
+                d_verify_d2h_pack_ptr,
+            })
+        }
+    }
+
+    pub(super) struct VerifyGraphRuntime {
+        pub enabled: bool,
+        pub warmup_done: bool,
+        pub logged_capture: bool,
+        pub scratch: Option<VerifyGraphScratch>,
+        pub final_post_moe: Option<CudaGraphHandle>,
+        pub layers: Vec<LayerVerifyGraphs>,
+    }
+
+    impl VerifyGraphRuntime {
+        pub(super) fn new(num_layers: usize) -> Self {
+            let enabled = std::env::var("MISTRALRS_QWEN4_VERIFY_GRAPHS")
+                .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+                .unwrap_or(true);
+            Self {
+                enabled,
+                warmup_done: false,
+                logged_capture: false,
+                scratch: None,
+                final_post_moe: None,
+                layers: (0..num_layers)
+                    .map(|_| LayerVerifyGraphs::default())
+                    .collect(),
+            }
+        }
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -1265,13 +1481,15 @@ pub struct Qwen4ExpTextModel {
     ple_stash: Mutex<Option<PleStash>>,
     tiered_moe: Option<Arc<MoeTieredEngine>>,
     #[cfg(feature = "cuda")]
-    use_paged: bool,
+    pub(super) use_paged: bool,
     #[cfg(feature = "cuda")]
     single_gpu: bool,
     #[cfg(feature = "cuda")]
     half_rot: usize,
     #[cfg(feature = "cuda")]
     decode_graphs: Mutex<decode_graphs::DecodeGraphRuntime>,
+    #[cfg(feature = "cuda")]
+    verify_graphs: Mutex<decode_graphs::VerifyGraphRuntime>,
     profiler: TokenProfiler,
 }
 
@@ -1543,20 +1761,37 @@ impl Qwen4ExpTextModel {
                     !mapper.uses_host_memory_for_resource(ple.table_resource_id());
             }
         }
-        let mtp = mtp
-            .then(|| {
-                Qwen4ExpMtpHead::load(
-                    &vb,
+        let mtp = if mtp {
+            Some(Qwen4ExpMtpHead::load(
+                &vb,
+                cfg,
+                qsa,
+                &*mapper,
+                normal_loading_metadata.loading_isq,
+                &real_device,
+                &attention_mechanism,
+                rotary_emb.clone(),
+            )?)
+        } else if let Ok(mtp_path) = std::env::var("MISTRALRS_MTP_GGUF") {
+            let trimmed = mtp_path.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(Qwen4ExpMtpHead::load_from_gguf(
+                    std::path::Path::new(trimmed),
                     cfg,
                     qsa,
                     &*mapper,
-                    normal_loading_metadata.loading_isq,
                     &real_device,
+                    vb.dtype(),
                     &attention_mechanism,
                     rotary_emb.clone(),
-                )
-            })
-            .transpose()?;
+                    tiered_moe.as_ref().cloned(),
+                )?)
+            }
+        } else {
+            None
+        };
         let final_mixer = GatedResidual::load(
             &cfg.gated_residual_config(),
             &cfg.quantization_config,
@@ -1683,6 +1918,10 @@ impl Qwen4ExpTextModel {
             half_rot: cfg.rot_dim() / 2,
             #[cfg(feature = "cuda")]
             decode_graphs: Mutex::new(decode_graphs::DecodeGraphRuntime::new(
+                num_layers_for_graphs,
+            )),
+            #[cfg(feature = "cuda")]
+            verify_graphs: Mutex::new(decode_graphs::VerifyGraphRuntime::new(
                 num_layers_for_graphs,
             )),
             profiler: TokenProfiler::from_env(),
@@ -1944,10 +2183,17 @@ impl Qwen4ExpTextModel {
                     }
                 }
             }
-            if layers.is_empty() {
+            let mtp_snap = match &self.mtp {
+                Some(m) => m.snapshot_contiguous_state()?,
+                None => None,
+            };
+            if layers.is_empty() && mtp_snap.is_none() {
                 Ok(None)
             } else {
-                Ok(Some(Arc::new(Qwen4ExpUnpagedAuxSnapshot { layers })))
+                Ok(Some(Arc::new(Qwen4ExpUnpagedAuxSnapshot {
+                    layers,
+                    mtp: mtp_snap,
+                })))
             }
         }
         #[cfg(not(feature = "cuda"))]
@@ -1974,6 +2220,9 @@ impl Qwen4ExpTextModel {
                         attn.restore_unpaged_state(snap);
                     }
                 }
+            }
+            if let (Some(m), Some(mtp_snap)) = (&self.mtp, &snaps.mtp) {
+                m.restore_contiguous_state(mtp_snap)?;
             }
             Ok(())
         }
@@ -2952,6 +3201,678 @@ impl Qwen4ExpTextModel {
         )))
     }
 
+    /// Stateless per-layer piecewise CUDA Graph path for multi-token MTP speculative verify
+    /// (`batch == 1, seq_len == 2..=8, is_verify && transition_gdn && BF16`).
+    /// Fuses `PostMoE(i-1) + attn_hc`, `attn_hc.combine + mlp_hc + router_topk`, `shared_expert`,
+    /// and `PostMoE(39)` while keeping `PLE` (`ple_stash`), `GDN TransitionLog` (`gdn_stash`),
+    /// and `QSA` (`save_verify_stash` + 256K host-spill) 100% untouched and mathematically bit-exact!
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_verify_layers_graphed(
+        &self,
+        xs: &Tensor,
+        input_ids: &Tensor,
+        position_ids: &Tensor,
+        attention_mask: &DeviceMappedMask,
+        hybrid_cache: &mut std::sync::MutexGuard<'_, HybridCache>,
+        recurrent_metadata: &crate::pipeline::RecurrentMetadata,
+        ctx: &ModelForwardContext<'_>,
+        mode: QsaMode,
+        positions: &[Option<usize>],
+        spans: &[(usize, usize)],
+        kv_lens: &[usize],
+        rectangular: bool,
+        batch_kind: RecurrentBatchKind,
+        checkpoint_lanes: usize,
+        transition_gdn: bool,
+        stash: bool,
+        gdn_stash: &mut Option<GdnReplayStash>,
+        ple_stash: &mut Option<PleStash>,
+        stash_slots_vec: &[u32],
+        prof_decode: bool,
+    ) -> Result<Option<GraphedDecodeOutput>> {
+        use decode_graphs::{
+            capture_stateless, copy_d2d_async, copy_d2d_async_to_ptr, tensor_cuda_ptr_bytes,
+            VerifyGraphScratch,
+        };
+
+        let Some(engine) = &self.tiered_moe else {
+            return Ok(None);
+        };
+        let Device::Cuda(cuda_dev) = &self.device else {
+            return Ok(None);
+        };
+        let (batch, seq_len, _) = xs.dims3()?;
+        if batch != 1 || !(2..=8).contains(&seq_len) {
+            return Ok(None);
+        }
+
+        let mut rt = self.verify_graphs.lock().expect("verify graphs poisoned");
+        if !rt.enabled {
+            return Ok(None);
+        }
+        if !rt.warmup_done {
+            rt.warmup_done = true;
+            return Ok(None);
+        }
+        let Some((d_gpu_partial, d_cpu_partial)) = engine.vram_verify_partial_tensors(seq_len)?
+        else {
+            return Ok(None);
+        };
+        let Some((d_verify_d2h_pack_ptr, _)) = engine.vram_verify_d2h_pack_ptr() else {
+            return Ok(None);
+        };
+
+        let stream = cuda_dev.cuda_stream();
+        let d_gpu_ptr = tensor_cuda_ptr_bytes(&d_gpu_partial, &stream)?.0;
+        let d_cpu_ptr = tensor_cuda_ptr_bytes(&d_cpu_partial, &stream)?.0;
+        let need_reinit = match &rt.scratch {
+            Some(s) => {
+                s.seq_len != seq_len
+                    || s.d_gpu_partial_ptr != d_gpu_ptr
+                    || s.d_cpu_partial_ptr != d_cpu_ptr
+                    || s.d_verify_d2h_pack_ptr != d_verify_d2h_pack_ptr
+            }
+            None => true,
+        };
+        if need_reinit {
+            let topk = self
+                .layers
+                .first()
+                .map_or(8, |l| l.moe.num_experts_per_tok);
+            let qsa_dims = self
+                .layers
+                .iter()
+                .find_map(|l| match &l.mixer {
+                    Mixer::Attention(a) => Some((
+                        a.num_heads(),
+                        a.num_kv_heads(),
+                        a.head_dim(),
+                        a.qsa_cfg().n_heads,
+                        a.qsa_cfg().head_dim,
+                    )),
+                    Mixer::Linear(_) => None,
+                })
+                .unwrap_or((1, 1, 1, 1, 1));
+            rt.scratch = Some(VerifyGraphScratch::new(
+                &self.device,
+                &stream,
+                self.dtype,
+                seq_len,
+                self.hc,
+                self.cfg.hidden_size,
+                topk,
+                self.half_rot,
+                qsa_dims,
+                d_gpu_partial,
+                d_cpu_partial,
+                d_verify_d2h_pack_ptr,
+            )?);
+            rt.final_post_moe = None;
+            for lg in &mut rt.layers {
+                *lg = Default::default();
+            }
+        }
+
+        let decode_graphs::VerifyGraphRuntime {
+            scratch,
+            final_post_moe,
+            layers: layer_graphs,
+            logged_capture,
+            ..
+        } = &mut *rt;
+        let scratch = scratch.as_mut().expect("verify scratch initialized");
+        let n_layers = self.layers.len();
+        let hidden = self.cfg.hidden_size;
+
+        let res0 = xs.repeat((1, 1, self.hc))?;
+        copy_d2d_async(&scratch.v_res_in, &res0, &stream)?;
+        let cos_sin = self.rotary_emb.compute_cos_sin(position_ids, self.dtype)?;
+        copy_d2d_async(&scratch.v_cos, &cos_sin.0, &stream)?;
+        copy_d2d_async(&scratch.v_sin, &cos_sin.1, &stream)?;
+        let v_cos_sin = (scratch.v_cos.clone(), scratch.v_sin.clone());
+        let layout = if rectangular {
+            crate::cuda::qwen4_exp::TokenLayout::rectangular(1, seq_len)
+        } else {
+            crate::cuda::qwen4_exp::TokenLayout::from_host(
+                spans,
+                kv_lens,
+                seq_len,
+                &self.device,
+            )?
+        };
+        let step = QsaStep {
+            mode,
+            positions,
+            layout: Some(&layout),
+            slot_mapping_1d: None,
+            cos_sin_aux: None,
+            out_scratch: Some(&scratch.v_qsa_y),
+            save_verify_stash: !ctx.is_paged(),
+        };
+
+        // Async PLE prefetch BEFORE Layer 0 so the ~3.5-4.0ms host mmap PLE gather for `seq_len`
+        // tokens overlaps completely behind Layer 0's GDN + MoE execution!
+        // IMPORTANT: when `stash == true`, snapshot `(pre_conv, pre_history)` BEFORE `ple_hash`
+        // advances `pool.recurrent_state` so speculative rollback remains 100% exact!
+        let ple_prefetch_plan: Option<(usize, Vec<u64>, Tensor, Option<(Tensor, Tensor)>)> = {
+            let mut plan = None;
+            for (idx, l) in self.layers.iter().enumerate() {
+                if idx > 0 {
+                    if let Some(ple) = &l.ple {
+                        if !ple.gathers_on_device() {
+                            let t_ple_hash = prof_decode.then(Instant::now);
+                            let input_ids_dev = if input_ids.device().same_device(&self.device)
+                                && input_ids.dtype() == DType::U32
+                            {
+                                input_ids.clone()
+                            } else {
+                                input_ids.to_device(&self.device)?
+                            };
+                            let indices = hybrid_cache
+                                .state_indices_for_layer(n_layers)?
+                                .ok_or_else(|| {
+                                    candle_core::Error::msg("PLE state indices are missing")
+                                })?;
+                            let Some(HybridLayerCache::Recurrent(pool)) =
+                                hybrid_cache.get_mut(n_layers)
+                            else {
+                                candle_core::bail!("Qwen4-Exp PLE state pool is missing");
+                            };
+                            let pre_state = stash
+                                .then(|| -> Result<_> {
+                                    Ok((
+                                        pool.gather_conv_state(&indices)?,
+                                        pool.gather_recurrent_state(&indices)?,
+                                    ))
+                                })
+                                .transpose()?;
+                            let state = PleState {
+                                conv: &pool.conv_state,
+                                history: &pool.recurrent_state,
+                                slots: &indices,
+                            };
+                            let rows = ple.compute_decode_rows(&input_ids_dev, &state, &layout)?;
+                            if let Some(t0) = t_ple_hash {
+                                self.profiler
+                                    .ple_us
+                                    .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            }
+                            plan = Some((idx, rows, input_ids_dev, pre_state));
+                        }
+                    }
+                    break;
+                }
+            }
+            plan
+        };
+
+        let mut prefetched_ple_meta: Option<(Tensor, Option<(Tensor, Tensor)>)> = None;
+        let loop_ok: bool = rayon::in_place_scope(|scope| -> Result<bool> {
+            let ple_dtype = self.dtype;
+            let mut ple_rx: Option<(usize, std::sync::mpsc::Receiver<Result<Tensor>>)> =
+                if let Some((ple_idx, rows, input_ids_dev, pre_state)) = ple_prefetch_plan {
+                    prefetched_ple_meta = Some((input_ids_dev, pre_state));
+                    let ple_ref = self.layers[ple_idx].ple.as_ref().expect("ple checked");
+                    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                    scope.spawn(move |_| {
+                        let _ = tx.send(ple_ref.gather_host_to_cpu(&rows, ple_dtype));
+                    });
+                    Some((ple_idx, rx))
+                } else {
+                    None
+                };
+
+            for (i, layer) in self.layers.iter().enumerate() {
+                // 1. Pre-Mixer: Fused [PostMoE(i-1) + attn_hc(i) (+ QSA-Pre projections for QSA layers!)].
+                if i > 0 && layer.ple.is_none() {
+                    let t_hc1 = prof_decode.then(Instant::now);
+                    let prev_layer = &self.layers[i - 1];
+                    let lg = &mut layer_graphs[i];
+                    if let Some(graph) = lg.post_moe_to_attn.as_ref() {
+                        graph.launch_unchecked()?;
+                    } else {
+                        let graph = capture_stateless(cuda_dev, || {
+                            let routed = (&scratch.d_gpu_partial + &scratch.d_cpu_partial)?
+                                .to_dtype(self.dtype)?
+                                .reshape((1, seq_len, hidden))?;
+                            let out = crate::layers::sigmoid_gated_add(
+                                &routed,
+                                &scratch.v_shared_out,
+                                &scratch.v_shared_gate,
+                            )?;
+                            let (next_res, next_xn) = prev_layer.mlp_hc.combine(
+                                &scratch.v_res_mid,
+                                &out,
+                                &scratch.v_mlp_inject,
+                                Some(&layer.attn_hc),
+                            )?;
+                            let xn = match next_xn {
+                                Some(x) => x,
+                                None => layer.attn_hc.norm(&next_res)?,
+                            };
+                            let (h, inject) = layer.attn_hc.mix_and_inject(&xn)?;
+                            copy_d2d_async(&scratch.v_res_in, &next_res, &stream)?;
+                            copy_d2d_async(&scratch.v_attn_inject, &inject, &stream)?;
+                            if let Mixer::Attention(attn) = &layer.mixer {
+                                let proj =
+                                    attn.project_qkv_and_index_with_rotated_q(&h, &v_cos_sin)?;
+                                copy_d2d_async(&scratch.v_qsa_q, &proj.q, &stream)?;
+                                copy_d2d_async(&scratch.v_qsa_k, &proj.k, &stream)?;
+                                copy_d2d_async(&scratch.v_qsa_v, &proj.v, &stream)?;
+                                copy_d2d_async(&scratch.v_qsa_gate, &proj.gate, &stream)?;
+                                copy_d2d_async(&scratch.v_qsa_idx_q, &proj.index_q, &stream)?;
+                                copy_d2d_async(&scratch.v_qsa_raw_k, &proj.raw_key, &stream)?;
+                            } else {
+                                copy_d2d_async(&scratch.v_attn_h, &h, &stream)?;
+                            }
+                            Ok(())
+                        })?;
+                        lg.post_moe_to_attn = Some(graph);
+                    }
+                    if let Some(t0) = t_hc1 {
+                        self.profiler
+                            .hc_us
+                            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    }
+                } else {
+                    if i > 0 {
+                        let t_hc0 = prof_decode.then(Instant::now);
+                        let prev_layer = &self.layers[i - 1];
+                        let prev_lg = &mut layer_graphs[i - 1];
+                        if let Some(graph) = prev_lg.post_moe_only.as_ref() {
+                            graph.launch_unchecked()?;
+                        } else {
+                            let graph = capture_stateless(cuda_dev, || {
+                                let routed = (&scratch.d_gpu_partial + &scratch.d_cpu_partial)?
+                                    .to_dtype(self.dtype)?
+                                    .reshape((1, seq_len, hidden))?;
+                                let out = crate::layers::sigmoid_gated_add(
+                                    &routed,
+                                    &scratch.v_shared_out,
+                                    &scratch.v_shared_gate,
+                                )?;
+                                let (next_res, _) = prev_layer.mlp_hc.combine(
+                                    &scratch.v_res_mid,
+                                    &out,
+                                    &scratch.v_mlp_inject,
+                                    None,
+                                )?;
+                                copy_d2d_async(&scratch.v_res_in, &next_res, &stream)?;
+                                Ok(())
+                            })?;
+                            prev_lg.post_moe_only = Some(graph);
+                        }
+                        if let Some(t0) = t_hc0 {
+                            self.profiler
+                                .hc_us
+                                .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        }
+                    }
+                    if let Some(ple) = &layer.ple {
+                        let t_ple = prof_decode.then(Instant::now);
+                        let indices = hybrid_cache
+                            .state_indices_for_layer(n_layers)?
+                            .ok_or_else(|| {
+                                candle_core::Error::msg("PLE state indices are missing")
+                            })?;
+                        let Some(HybridLayerCache::Recurrent(pool)) =
+                            hybrid_cache.get_mut(n_layers)
+                        else {
+                            candle_core::bail!("Qwen4-Exp PLE state pool is missing");
+                        };
+                        let state = PleState {
+                            conv: &pool.conv_state,
+                            history: &pool.recurrent_state,
+                            slots: &indices,
+                        };
+                        let mut conv_inputs = None;
+                        let (ple_out, pre_state, input_ids_dev) =
+                            if ple_rx.as_ref().is_some_and(|(idx, _)| *idx == i) {
+                                let (_, rx) = ple_rx.take().unwrap();
+                                let emb_cpu = rx.recv().map_err(|_| {
+                                    candle_core::Error::msg(
+                                        "PLE async verify prefetch channel closed",
+                                    )
+                                })??;
+                                let (ids_dev, pre_st) = prefetched_ple_meta
+                                    .take()
+                                    .expect("prefetched_ple_meta checked");
+                                let out = ple.forward_with_prefetched_emb_and_stash(
+                                    &scratch.v_res_in,
+                                    &emb_cpu,
+                                    &state,
+                                    &layout,
+                                    pre_st.as_ref().map(|_| &mut conv_inputs),
+                                )?;
+                                (out, pre_st, ids_dev)
+                            } else {
+                                let ids_dev = input_ids.to_device(&self.device)?;
+                                let pre_st = stash
+                                    .then(|| -> Result<_> {
+                                        Ok((
+                                            pool.gather_conv_state(&indices)?,
+                                            pool.gather_recurrent_state(&indices)?,
+                                        ))
+                                    })
+                                    .transpose()?;
+                                let out = ple.forward(
+                                    &scratch.v_res_in,
+                                    &ids_dev,
+                                    &state,
+                                    &PleBatch {
+                                        seqs: spans,
+                                        layout: Some(&layout),
+                                    },
+                                    pre_st.as_ref().map(|_| &mut conv_inputs),
+                                )?;
+                                (out, pre_st, ids_dev)
+                            };
+                        copy_d2d_async(&scratch.v_res_in, &ple_out, &stream)?;
+                        if let (Some((conv, history)), Some(conv_inputs)) = (pre_state, conv_inputs)
+                        {
+                            let tokens = (input_ids_dev.to_dtype(DType::F32)? + 1.0)?;
+                            *ple_stash = Some(PleStash {
+                                slots: stash_slots_vec.to_vec(),
+                                conv,
+                                history,
+                                conv_inputs: conv_inputs.reshape((1, seq_len, ()))?,
+                                tokens,
+                            });
+                        }
+                        if let Some(t0) = t_ple {
+                            self.profiler
+                                .ple_us
+                                .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        }
+                    }
+                    let t_hc1 = prof_decode.then(Instant::now);
+                    let lg = &mut layer_graphs[i];
+                    if let Some(graph) = lg.attn_hc_only.as_ref() {
+                        graph.launch_unchecked()?;
+                    } else {
+                        let graph = capture_stateless(cuda_dev, || {
+                            let xn = layer.attn_hc.norm(&scratch.v_res_in)?;
+                            let (h, inject) = layer.attn_hc.mix_and_inject(&xn)?;
+                            copy_d2d_async(&scratch.v_attn_inject, &inject, &stream)?;
+                            if let Mixer::Attention(attn) = &layer.mixer {
+                                let proj =
+                                    attn.project_qkv_and_index_with_rotated_q(&h, &v_cos_sin)?;
+                                copy_d2d_async(&scratch.v_qsa_q, &proj.q, &stream)?;
+                                copy_d2d_async(&scratch.v_qsa_k, &proj.k, &stream)?;
+                                copy_d2d_async(&scratch.v_qsa_v, &proj.v, &stream)?;
+                                copy_d2d_async(&scratch.v_qsa_gate, &proj.gate, &stream)?;
+                                copy_d2d_async(&scratch.v_qsa_idx_q, &proj.index_q, &stream)?;
+                                copy_d2d_async(&scratch.v_qsa_raw_k, &proj.raw_key, &stream)?;
+                            } else {
+                                copy_d2d_async(&scratch.v_attn_h, &h, &stream)?;
+                            }
+                            Ok(())
+                        })?;
+                        lg.attn_hc_only = Some(graph);
+                    }
+                    if let Some(t0) = t_hc1 {
+                        self.profiler
+                            .hc_us
+                            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    }
+                }
+
+                // 2. Mixer: QSA dynamic attention ONLY (projections & o_proj are graphed!) or GDN TransitionLog.
+                match &layer.mixer {
+                    Mixer::Attention(attn) => {
+                        let t_qsa = prof_decode.then(Instant::now);
+                        let Some(HybridLayerCache::Attention(kv_cache)) = hybrid_cache.get_mut(i)
+                        else {
+                            candle_core::bail!("Hybrid cache layer {i} is not an attention cache");
+                        };
+                        let proj = QsaProjected {
+                            q: scratch.v_qsa_q.clone(),
+                            k: scratch.v_qsa_k.clone(),
+                            v: scratch.v_qsa_v.clone(),
+                            gate: scratch.v_qsa_gate.clone(),
+                            index_q: scratch.v_qsa_idx_q.clone(),
+                            raw_key: scratch.v_qsa_raw_k.clone(),
+                            index_q_rotated: true,
+                        };
+                        let y = attn.attend_projected(
+                            &proj,
+                            &v_cos_sin,
+                            &attention_mask.get(&self.device),
+                            Some(kv_cache),
+                            ctx.paged_layer(i),
+                            ctx.flash_params(),
+                            &step,
+                        )?;
+                        if tensor_cuda_ptr_bytes(&y, &stream)?.0 != scratch.v_qsa_y_ptr {
+                            copy_d2d_async(&scratch.v_qsa_y, &y, &stream)?;
+                        }
+                        if let Some(t0) = t_qsa {
+                            self.profiler
+                                .qsa_us
+                                .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        }
+                    }
+                    Mixer::Linear(gdn) => {
+                        let t_gdn = prof_decode.then(Instant::now);
+                        let indices = hybrid_cache.state_indices_for_layer(i)?.ok_or_else(|| {
+                            candle_core::Error::msg(format!(
+                                "Hybrid cache layer {i} has no state indices"
+                            ))
+                        })?;
+                        let Some(HybridLayerCache::Recurrent(pool)) = hybrid_cache.get_mut(i)
+                        else {
+                            candle_core::bail!("Hybrid cache layer {i} is not recurrent");
+                        };
+                        let mut gdn_cache = GdnLayerCache::checkout(pool, &indices, batch_kind)?;
+                        let mut projected = None;
+                        let o = gdn.forward_with_stash(
+                            &scratch.v_attn_h,
+                            &mut gdn_cache,
+                            batch_kind,
+                            if transition_gdn { checkpoint_lanes } else { 1 },
+                            transition_gdn,
+                            gdn_stash.as_ref().map(|_| &mut projected),
+                        )?;
+                        if let Some(st) = gdn_stash.as_mut() {
+                            match projected {
+                                Some(GdnSpeculativeStash::Transition(transitions)) => {
+                                    st.layers.push(GdnLayerStash {
+                                        layer_idx: i,
+                                        state_layout: pool.state_layout(),
+                                        rollback: GdnLayerRollback::Transition(transitions),
+                                    });
+                                }
+                                _ => candle_core::bail!(
+                                    "Qwen4-Exp graphed GDN verify returned no Transition stash"
+                                ),
+                            }
+                        }
+                        gdn_cache.commit(pool, &indices, recurrent_metadata.state_indices_host())?;
+                        copy_d2d_async(&scratch.v_attn_out, &o, &stream)?;
+                        if let Some(t0) = t_gdn {
+                            self.profiler
+                                .gdn_us
+                                .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        }
+                    }
+                }
+
+                // 3. Fused [(QSA o_proj +) attn_hc.combine + mlp_hc + router_topk + packed D2H staging] Graph!
+                let t_hc2 = prof_decode.then(Instant::now);
+                let topk_k = layer.moe.num_experts_per_tok;
+                let topk_cfg = crate::ops::MoeRouterTopKConfig {
+                    top_k: topk_k,
+                    score_function: crate::ops::MoeRouterScoreFunction::Softmax,
+                    selected_weight: crate::ops::MoeRouterSelectedWeight::Score,
+                    renormalize: layer.moe.norm_topk_prob,
+                    norm_min: 0.0,
+                    output_scale: 1.0,
+                    logit_clip: None,
+                };
+                let lg = &mut layer_graphs[i];
+                if let Some(graph) = lg.post_mixer_router.as_ref() {
+                    graph.launch_unchecked()?;
+                } else {
+                    let x_bytes = (seq_len * hidden * 2) as u64;
+                    let ids_bytes = (seq_len * topk_k * 4) as u64;
+                    let graph = capture_stateless(cuda_dev, || {
+                        let attn_out_storage;
+                        let attn_out_ref = if let Mixer::Attention(attn) = &layer.mixer {
+                            attn_out_storage =
+                                attn.finish_gated_o_proj(&scratch.v_qsa_y, &scratch.v_qsa_gate)?;
+                            &attn_out_storage
+                        } else {
+                            &scratch.v_attn_out
+                        };
+                        let (res_mid, xn_mid) = layer.attn_hc.combine(
+                            &scratch.v_res_in,
+                            attn_out_ref,
+                            &scratch.v_attn_inject,
+                            Some(&layer.mlp_hc),
+                        )?;
+                        let xn_mid = match xn_mid {
+                            Some(x) => x,
+                            None => layer.mlp_hc.norm(&res_mid)?,
+                        };
+                        let (h_mlp, mlp_inject) = layer.mlp_hc.mix_and_inject(&xn_mid)?;
+                        let h_mlp_flat = h_mlp.reshape((seq_len, hidden))?;
+                        let router_logits =
+                            crate::layers::router_linear(&layer.moe.gate, &h_mlp_flat)?;
+                        let topk =
+                            crate::ops::moe_router_topk(&router_logits, topk_cfg, None, None)?;
+                        let ids_u32 = if topk.indices.dtype() == DType::U32 {
+                            topk.indices
+                        } else {
+                            topk.indices.to_dtype(DType::U32)?
+                        };
+                        let w_f32 = if topk.values.dtype() == DType::F32 {
+                            topk.values
+                        } else {
+                            topk.values.to_dtype(DType::F32)?
+                        };
+                        copy_d2d_async(&scratch.v_res_mid, &res_mid, &stream)?;
+                        copy_d2d_async(&scratch.v_mlp_h, &h_mlp, &stream)?;
+                        copy_d2d_async(&scratch.v_mlp_inject, &mlp_inject, &stream)?;
+                        // Pack `[h_mlp_bf16 || ids_u32 || w_f32]` contiguously so verify D2H issues
+                        // ONE single PCIe DMA per layer (40 DMAs/step instead of 120!).
+                        copy_d2d_async_to_ptr(scratch.d_verify_d2h_pack_ptr, &h_mlp_flat, &stream)?;
+                        copy_d2d_async_to_ptr(
+                            scratch.d_verify_d2h_pack_ptr + x_bytes,
+                            &ids_u32,
+                            &stream,
+                        )?;
+                        copy_d2d_async_to_ptr(
+                            scratch.d_verify_d2h_pack_ptr + x_bytes + ids_bytes,
+                            &w_f32,
+                            &stream,
+                        )?;
+                        Ok(())
+                    })?;
+                    lg.post_mixer_router = Some(graph);
+                }
+                if let Some(t0) = t_hc2 {
+                    self.profiler
+                        .hc_us
+                        .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
+
+                // 4. Zero-alloc Hybrid Verify MoE (1-shot packed D2H overlapped with Graphed SharedExpert!).
+                let t_moe = prof_decode.then(Instant::now);
+                let ran_partials = engine.forward_overlapped_cuda_verify_partials_packed(
+                    i,
+                    &scratch.v_mlp_h_flat,
+                    &scratch.v_topk_ids,
+                    &scratch.v_topk_weights,
+                    seq_len,
+                    topk_k,
+                    || {
+                        if let Some(graph) = lg.shared_expert.as_ref() {
+                            graph.launch_unchecked()?;
+                        } else {
+                            let graph = capture_stateless(cuda_dev, || {
+                                let sg = crate::layers::router_linear(
+                                    &layer.moe.shared_expert_gate,
+                                    &scratch.v_mlp_h_flat,
+                                )?
+                                .reshape((1, seq_len, 1))?;
+                                let so = layer.moe.shared_expert.forward(&scratch.v_mlp_h)?;
+                                copy_d2d_async(&scratch.v_shared_gate, &sg, &stream)?;
+                                copy_d2d_async(&scratch.v_shared_out, &so, &stream)?;
+                                Ok(())
+                            })?;
+                            lg.shared_expert = Some(graph);
+                        }
+                        Ok(())
+                    },
+                )?;
+                if ran_partials.is_none() {
+                    return Ok(false);
+                }
+                if let Some(t0) = t_moe {
+                    self.profiler
+                        .moe_us
+                        .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
+            }
+            Ok(true)
+        })?;
+        if !loop_ok {
+            return Ok(None);
+        }
+
+        // 5. Final PostMoE(last) + final_mixer.norm Graph!
+        let t_hc_end = prof_decode.then(Instant::now);
+        let last_layer = &self.layers[n_layers - 1];
+        if let Some(graph) = final_post_moe.as_ref() {
+            graph.launch_unchecked()?;
+        } else {
+            let graph = capture_stateless(cuda_dev, || {
+                let routed = (&scratch.d_gpu_partial + &scratch.d_cpu_partial)?
+                    .to_dtype(self.dtype)?
+                    .reshape((1, seq_len, hidden))?;
+                let out = crate::layers::sigmoid_gated_add(
+                    &routed,
+                    &scratch.v_shared_out,
+                    &scratch.v_shared_gate,
+                )?;
+                let (next_res, next_xn) = last_layer.mlp_hc.combine(
+                    &scratch.v_res_mid,
+                    &out,
+                    &scratch.v_mlp_inject,
+                    Some(&self.final_mixer),
+                )?;
+                let xn = match next_xn {
+                    Some(x) => x,
+                    None => self.final_mixer.norm(&next_res)?,
+                };
+                copy_d2d_async(&scratch.v_res_in, &next_res, &stream)?;
+                copy_d2d_async(&scratch.v_xn_in, &xn, &stream)?;
+                Ok(())
+            })?;
+            *final_post_moe = Some(graph);
+        }
+        if let Some(t0) = t_hc_end {
+            self.profiler
+                .hc_us
+                .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+
+        if !*logged_capture {
+            *logged_capture = true;
+            tracing::info!(
+                "Qwen4ExpTextModel: active per-layer piecewise VERIFY CUDA Graphs (seq_len={seq_len}, {n_layers} layers: PostMoE+AttnHC, AttnCombine+MlpHC+Router, SharedExpert, FinalPostMoE)"
+            );
+        }
+
+        // Snapshot final residual & norm out of fixed graph scratch (48 KB D2D, zero aliasing with `last_spec_capture`).
+        let out_res = Tensor::zeros(scratch.v_res_in.shape(), self.dtype, &self.device)?;
+        let out_xn = Tensor::zeros(scratch.v_xn_in.shape(), self.dtype, &self.device)?;
+        copy_d2d_async(&out_res, &scratch.v_res_in, &stream)?;
+        copy_d2d_async(&out_xn, &scratch.v_xn_in, &stream)?;
+        Ok(Some(GraphedDecodeOutput::Hidden(out_res, Some(out_xn))))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn forward_embeds(
         &self,
@@ -3006,7 +3927,7 @@ impl Qwen4ExpTextModel {
         chunk_logits: ChunkLogits,
     ) -> Result<Tensor> {
         let (batch, seq_len, _) = xs.dims3()?;
-        let prof_decode = self.profiler.enabled && batch == 1 && seq_len == 1;
+        let prof_decode = self.profiler.enabled && batch == 1 && seq_len <= 8;
         if prof_decode {
             self.profiler.on_enter_decode();
         }
@@ -3145,6 +4066,48 @@ impl Qwen4ExpTextModel {
                     return Err(err);
                 }
             }
+        } else if self.single_gpu
+            && batch == 1
+            && (2..=8).contains(&seq_len)
+            && is_verify
+            && transition_gdn
+            && packed_layout.is_none()
+            && self.dtype == DType::BF16
+            && xs.device().is_cuda()
+            && self.tiered_moe.is_some()
+        {
+            let slots_vec = stash_slots();
+            match self.forward_verify_layers_graphed(
+                &xs,
+                input_ids,
+                position_ids,
+                &attention_mask,
+                &mut hybrid_cache,
+                &recurrent_metadata,
+                ctx,
+                mode,
+                &positions,
+                &spans,
+                &kv_lens,
+                rectangular,
+                batch_kind,
+                checkpoint_lanes,
+                transition_gdn,
+                stash,
+                &mut gdn_stash,
+                &mut ple_stash,
+                &slots_vec,
+                prof_decode,
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    tracing::warn!(
+                        "Qwen4ExpTextModel: disabling per-layer verify CUDA Graphs after error: {err}"
+                    );
+                    self.verify_graphs.lock().expect("verify graphs poisoned").enabled = false;
+                    return Err(err);
+                }
+            }
         } else {
             None
         };
@@ -3185,12 +4148,12 @@ impl Qwen4ExpTextModel {
         let mut layouts = HashMap::new();
         #[cfg(feature = "cuda")]
         let mut slot_mappings_1d: HashMap<candle_core::DeviceLocation, Tensor> = HashMap::new();
-        // Populate Candle's H2D param cache on the eager decode warmup step so GDN/QSA graphs
+        // Populate Candle's H2D param cache on the eager decode/verify warmup step so graphs
         // capture with zero h2d cache misses on step 2.
         #[cfg(feature = "cuda")]
         let _warmup_htod_guard = if batch == 1
-            && seq_len == 1
-            && batch_kind == RecurrentBatchKind::Decode
+            && ((seq_len == 1 && batch_kind == RecurrentBatchKind::Decode)
+                || ((2..=8).contains(&seq_len) && is_verify && transition_gdn))
             && self.tiered_moe.is_some()
         {
             if let Device::Cuda(cuda_dev) = &self.device {
@@ -3440,6 +4403,18 @@ impl Qwen4ExpTextModel {
         }
         }
         if matches!(chunk_logits, ChunkLogits::Skip) {
+            if store_spec && batch_kind == RecurrentBatchKind::Prefill {
+                let res_dev = res.to_device(&self.device)?;
+                let positions = position_ids.to_device(&self.device)?;
+                *self
+                    .last_full_capture
+                    .lock()
+                    .expect("spec capture poisoned") = Some(SpecCapture {
+                    hidden: res_dev,
+                    positions,
+                    taps: Vec::new(),
+                });
+            }
             return Tensor::zeros((0,), self.dtype, &self.device);
         }
         let t_lm = prof_decode.then(Instant::now);
@@ -3459,16 +4434,25 @@ impl Qwen4ExpTextModel {
                     positions: positions.clone(),
                     taps: Vec::new(),
                 });
-            let positions = ctx
-                .logits(&positions.permute((1, 2, 0))?.contiguous()?)?
-                .permute((2, 0, 1))?
-                .contiguous()?;
+            let (spec_hidden, spec_positions) = match chunk_logits {
+                ChunkLogits::LastTokenOnly => (
+                    res.narrow(1, seq_len - 1, 1)?.contiguous()?,
+                    positions.narrow(2, seq_len - 1, 1)?.contiguous()?,
+                ),
+                ChunkLogits::FromContext => (
+                    ctx.logits(&res)?,
+                    ctx.logits(&positions.permute((1, 2, 0))?.contiguous()?)?
+                        .permute((2, 0, 1))?
+                        .contiguous()?,
+                ),
+                ChunkLogits::Skip => unreachable!(),
+            };
             *self
                 .last_spec_capture
                 .lock()
                 .expect("spec capture poisoned") = Some(SpecCapture {
-                hidden: ctx.logits(&res)?,
-                positions,
+                hidden: spec_hidden,
+                positions: spec_positions,
                 taps: Vec::new(),
             });
         }

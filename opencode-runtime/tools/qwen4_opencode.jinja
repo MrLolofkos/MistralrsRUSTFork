@@ -145,11 +145,11 @@ If you choose to call a function, use exactly this format:
     {%- endif -%}
     {%- set effort = 'off' -%}
 {%- endif -%}
-{%- set preserve_thinking = preserve_thinking | default(true) -%}
+{%- set preserve_thinking = preserve_thinking | default(false) -%}
 {%- if preserve_thinking is not none and preserve_thinking is not boolean -%}
     {{- raise_exception('Unexpected preserve_thinking ' ~ preserve_thinking ~ '. Expected true, false or none.') -}}
 {%- endif -%}
-{%- set preserve_thinking = true if preserve_thinking is none else preserve_thinking -%}
+{%- set preserve_thinking = false if preserve_thinking is none else preserve_thinking -%}
 {{- '<|im_start|>system
 ' + 'Reasoning effort is set to ' + effort + '.' -}}
 {%- if tools -%}
@@ -209,7 +209,9 @@ If you choose to call a function, use exactly this format:
     {%- endif -%}
 {%- endfor -%}
 {%- set messages = order.messages -%}
-{#- with preserve_thinking=false, reasoning survives only on and after the last user turn -#}
+{#- Official Qwen4 rule: with preserve_thinking=false, reasoning survives on and after the last
+    user turn (keeping full interleaved chain-of-thought across multi-step tool loops and 99%+
+    prefix cache hits), while stripping older finished tasks before the last user turn. -#}
 {%- set ns = namespace(last_user=-1) -%}
 {%- if not preserve_thinking -%}
     {%- for message in messages -%}
@@ -235,6 +237,10 @@ If you choose to call a function, use exactly this format:
             {%- set reasoning = '' -%}
         {%- endif -%}
         {%- set content = render_content(message.get('content')) | trim -%}
+        {%- if not preserve_thinking and loop.index0 < ns.last_user and content.startswith('<think>') and '</think>' in content -%}
+            {%- set parts = content.split('</think>') -%}
+            {%- set content = (parts[1:] | join('</think>')) | trim -%}
+        {%- endif -%}
         {{- '<|im_start|>assistant
 <think>' -}}
         {#- Keep prefilled tags outside the assistant loss mask. -#}

@@ -72,6 +72,27 @@ pub(crate) trait BuiltinMtpHost {
     fn mtp_draft_logits(&self, hidden: &Tensor) -> Result<Tensor>;
     fn mtp_spec_capture(&self) -> Option<SpecCapture>;
     fn mtp_full_capture(&self) -> Option<SpecCapture>;
+
+    /// Contiguous (non-paged) MTP hooks for single-sequence STRATA execution.
+    fn mtp_supports_contiguous(&self) -> bool {
+        false
+    }
+    fn mtp_forward_contiguous(
+        &self,
+        _input_embeds: &Tensor,
+        _target_hidden: &Tensor,
+        _positions: &Tensor,
+        _kv_offset: usize,
+    ) -> Result<MtpDraftOutput> {
+        candle_core::bail!("contiguous MTP forward is not supported by this model")
+    }
+    fn mtp_truncate_contiguous(&self, _len: usize) -> Result<()> {
+        Ok(())
+    }
+    fn mtp_snapshot_contiguous_aux(&self) -> Result<Option<Box<dyn std::any::Any + Send + Sync>>> {
+        Ok(None)
+    }
+    fn mtp_restore_contiguous_aux(&self, _snap: &(dyn std::any::Any + Send + Sync)) {}
 }
 
 /// The last prompt position of a sequence: its next token is only known once sampled, so the
@@ -93,6 +114,8 @@ struct DraftRow {
 #[derive(Default)]
 pub(crate) struct BuiltinMtpProposer {
     pending_prompt_tails: Mutex<HashMap<usize, PendingPromptTail>>,
+    #[cfg(feature = "cuda")]
+    ranked_topk_ws: Mutex<Option<crate::ops::CudaRankedTopKPackedWorkspace>>,
 }
 
 impl BuiltinMtpProposer {
@@ -213,6 +236,112 @@ impl BuiltinMtpProposer {
         Ok(())
     }
 
+    /// Contiguous (non-paged) prefill hook called directly from single-sequence chunked or
+    /// full prompt prefill so `mtp_head.contiguous_kv` stays 100% synced up to `prompt_len - 1`,
+    /// and the final prompt token's hidden state is stashed as `PendingPromptTail` for bootstrap.
+    pub(crate) fn prefill_contiguous_chunk<H: BuiltinMtpHost + ?Sized>(
+        &self,
+        host: &H,
+        seq_id: usize,
+        chunk_tokens: &[u32],
+        next_token_after_chunk: Option<u32>,
+        target_hidden: &Tensor,
+        positions: &Tensor,
+        chunk_offset: usize,
+        is_last_chunk: bool,
+    ) -> Result<()> {
+        let len = chunk_tokens.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let device = host.mtp_device();
+        let dtype = host.mtp_dtype();
+        let pos_u32 = positions.to_dtype(DType::U32)?;
+        let mrope = match pos_u32.rank() {
+            3 => pos_u32.to_vec3::<u32>()?,
+            2 => {
+                let p = pos_u32.to_vec2::<u32>()?;
+                vec![p.clone(), p.clone(), p]
+            }
+            r => candle_core::bail!("unexpected MTP contiguous prefill positions rank {r}"),
+        };
+
+        // Feed rows `0..feed_len` into MTP contiguous KV (`row r` gets shifted token `r + 1`).
+        let feed_len = if is_last_chunk { len.saturating_sub(1) } else { len };
+        if feed_len > 0 {
+            let mut shifted = Vec::with_capacity(feed_len);
+            for r in 0..feed_len {
+                let tok = if r + 1 < len {
+                    chunk_tokens[r + 1]
+                } else {
+                    next_token_after_chunk.unwrap_or(PLACEHOLDER_TOKEN)
+                };
+                shifted.push(tok);
+            }
+            let tok_t = Tensor::from_vec(shifted, (1, feed_len), device)?;
+            let embeds = host.mtp_embed_tokens(&tok_t)?.to_dtype(dtype)?;
+            let hid = target_hidden
+                .narrow(1, 0, feed_len)?
+                .contiguous()?
+                .to_device(device)?
+                .to_dtype(dtype)?;
+            let pos_slice = pos_u32.narrow(2, 0, feed_len)?.contiguous()?.to_device(device)?;
+            let _ = host.mtp_forward_contiguous(&embeds, &hid, &pos_slice, chunk_offset)?;
+        }
+
+        if is_last_chunk {
+            let tail_row = len - 1;
+            let tail_mrope = [
+                mrope[0][0][tail_row],
+                mrope[1][0][tail_row],
+                mrope[2][0][tail_row],
+            ];
+            let tail_hidden = target_hidden
+                .narrow(1, tail_row, 1)?
+                .contiguous()?
+                .to_device(device)?
+                .to_dtype(dtype)?;
+            let mut tails = self
+                .pending_prompt_tails
+                .lock()
+                .expect("mtp tails poisoned");
+            tails.insert(
+                seq_id,
+                PendingPromptTail {
+                    position: chunk_offset + tail_row,
+                    hidden: tail_hidden,
+                    mrope: tail_mrope,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn drafter_forward_contiguous<H: BuiltinMtpHost + ?Sized>(
+        host: &H,
+        rows: &[DraftRow],
+        target_hidden: &Tensor,
+        kv_offset: usize,
+    ) -> Result<MtpDraftOutput> {
+        let device = host.mtp_device();
+        let n = rows.len();
+        let tokens = Tensor::from_vec(
+            rows.iter().map(|row| row.token).collect::<Vec<_>>(),
+            (1, n),
+            device,
+        )?;
+        let mut mrope = Vec::with_capacity(MROPE_DIMS * n);
+        for dim in 0..MROPE_DIMS {
+            mrope.extend(rows.iter().map(|row| row.mrope[dim]));
+        }
+        let positions = Tensor::from_vec(mrope, (MROPE_DIMS, 1, n), device)?;
+        let embeds = host.mtp_embed_tokens(&tokens)?.to_dtype(host.mtp_dtype())?;
+        let target_hidden = target_hidden
+            .to_device(device)?
+            .to_dtype(host.mtp_dtype())?;
+        host.mtp_forward_contiguous(&embeds, &target_hidden, &positions, kv_offset)
+    }
+
     pub(crate) fn propose<H: BuiltinMtpHost + ?Sized>(
         &self,
         host: &H,
@@ -236,6 +365,270 @@ impl BuiltinMtpProposer {
                 ctx.base_lens.len()
             );
         }
+
+        // Contiguous (non-paged) fast path for single-sequence Windows STRATA mode!
+        if matches!(ctx.cache, SpeculativeKvCache::None) && host.mtp_supports_contiguous() {
+            if batch != 1 {
+                return Ok(None);
+            }
+            let Some(capture) = host.mtp_spec_capture() else {
+                return Ok(None);
+            };
+            let CaptureView { hidden, mrope } = capture_view(&capture)?;
+            let seq = ctx.sequences[0];
+            let seq_id = ctx.seq_ids[0];
+            let (batch_idx, count) = ctx.target_rows[0];
+            let base_len = ctx.base_lens[0];
+            let toks = seq.get_toks();
+            if count == 0 || base_len < count || toks.len() <= base_len {
+                return Ok(None);
+            }
+            let pending_tail = self
+                .take_prompt_tails(&[seq_id, usize::MAX])
+                .into_iter()
+                .flatten()
+                .next();
+            let mut rows = Vec::with_capacity(count + 1);
+            let mut hidden_rows = Vec::with_capacity(2);
+            if let Some(tail) = pending_tail {
+                if tail.position + 1 < toks.len() && tail.position < base_len - count {
+                    rows.push(DraftRow {
+                        seq_id,
+                        position: tail.position,
+                        token: toks[tail.position + 1],
+                        mrope: tail.mrope,
+                    });
+                    hidden_rows.push(tail.hidden.to_device(hidden.device())?);
+                }
+            }
+            for r in 0..count {
+                let position = base_len - count + r;
+                rows.push(DraftRow {
+                    seq_id,
+                    position,
+                    token: toks[position + 1],
+                    mrope: mrope_at(&mrope, batch_idx, r)?,
+                });
+            }
+            hidden_rows.push(hidden.narrow(0, batch_idx, 1)?.narrow(1, 0, count)?);
+            let target_hidden = if hidden_rows.len() == 1 {
+                hidden_rows.pop().unwrap()
+            } else {
+                Tensor::cat(&hidden_rows, 1)?
+            };
+            let refresh_offset = rows[0].position;
+            let refreshed = Self::drafter_forward_contiguous(host, &rows, &target_hidden, refresh_offset)?;
+            let last_pos_in_refresh = rows.len() - 1;
+            let mut cur_hidden = MtpDraftOutput {
+                logits_hidden: refreshed.logits_hidden.narrow(1, last_pos_in_refresh, 1)?,
+                chain_hidden: refreshed
+                    .chain_hidden
+                    .map(|c| c.narrow(1, last_pos_in_refresh, 1))
+                    .transpose()?,
+            };
+            let mut cursor_pos = rows[last_pos_in_refresh].position;
+            let mut cursor_mrope = rows[last_pos_in_refresh].mrope;
+
+            // Snapshot QSA aux state before speculative draft chaining so rollback to `base_len` is exact.
+            let aux_snap = if n_predict > 1 {
+                host.mtp_snapshot_contiguous_aux()?
+            } else {
+                None
+            };
+
+            let mut contexts = vec![toks.to_vec()];
+            let mut draft_tokens = Vec::with_capacity(n_predict);
+            #[cfg(feature = "cuda")]
+            let cuda_plan = ctx.sequences[0]
+                .sampler()
+                .cuda_resident_sampling_plan(false);
+            #[cfg(feature = "cuda")]
+            let sparse_topk_k = cuda_plan.and_then(|plan| match plan.kind {
+                crate::sampler::CudaBatchSamplingKind::TopK { k }
+                    if k > 0
+                        && k <= crate::cuda::speculative_rejection::SPARSE_REJECTION_MAX_Q_WIDTH =>
+                {
+                    Some((k, plan))
+                }
+                _ => None,
+            });
+            #[cfg(feature = "cuda")]
+            let greedy_cuda = cuda_plan.is_some_and(|p| p.kind.is_argmax());
+
+            #[cfg(feature = "cuda")]
+            let mut sparse_ids: Vec<u32> = Vec::new();
+            #[cfg(feature = "cuda")]
+            let mut sparse_probs: Vec<f32> = Vec::new();
+            #[cfg(feature = "cuda")]
+            let mut sparse_device: Option<Device> = None;
+            #[cfg(feature = "cuda")]
+            let mut used_sparse = false;
+
+            let mut logits = Vec::with_capacity(n_predict);
+            for step in 0..n_predict {
+                let step_logits = host.mtp_draft_logits(&cur_hidden.logits_hidden)?;
+                let mut d_tok_opt: Option<u32> = None;
+
+                #[cfg(feature = "cuda")]
+                if let Some((k, plan)) = sparse_topk_k {
+                    if step_logits.device().is_cuda()
+                        && crate::ops::cuda_topk_ranked_packed_max_k(
+                            step_logits.dims().last().copied().unwrap_or(0),
+                        )
+                        .is_some_and(|max_k| k <= max_k)
+                    {
+                        let packed = {
+                            let mut ws = self
+                                .ranked_topk_ws
+                                .lock()
+                                .expect("mtp ranked_topk_ws poisoned");
+                            crate::ops::cuda_topk_ranked_packed_batched_with_workspace(
+                                &step_logits.contiguous()?,
+                                k,
+                                &mut ws,
+                            )?
+                        };
+                        let vals = packed.packed.flatten_all()?.to_vec1::<f32>()?;
+                        if vals.len() == 2 * k {
+                            let top_v = &vals[..k];
+                            let top_i = &vals[k..2 * k];
+                            let max_scaled = top_v[0] * plan.inverse_temperature;
+                            if max_scaled.is_finite() {
+                                let mut probs = Vec::with_capacity(k);
+                                let mut sum = 0.0f32;
+                                for &v in top_v {
+                                    let p = (v * plan.inverse_temperature - max_scaled).exp();
+                                    probs.push(p);
+                                    sum += p;
+                                }
+                                if sum > 0.0 && sum.is_finite() {
+                                    for p in &mut probs {
+                                        *p /= sum;
+                                    }
+                                    if plan.top_p > 0.0 && plan.top_p < 1.0 {
+                                        let mut cum = 0.0f32;
+                                        for (idx, p) in probs.iter_mut().enumerate() {
+                                            if idx > 0 && cum >= plan.top_p {
+                                                *p = 0.0;
+                                            } else {
+                                                cum += *p;
+                                            }
+                                        }
+                                    }
+                                    if plan.min_p > 0.0 && plan.min_p < 1.0 {
+                                        let thresh = probs[0] * plan.min_p;
+                                        for (idx, p) in probs.iter_mut().enumerate() {
+                                            if idx > 0 && *p < thresh {
+                                                *p = 0.0;
+                                            }
+                                        }
+                                    }
+                                    let renorm: f32 = probs.iter().sum();
+                                    if renorm > 0.0 && renorm.is_finite() {
+                                        for p in &mut probs {
+                                            *p /= renorm;
+                                        }
+                                        let u = {
+                                            let seq_rng = ctx.sequences[0].sampling_rng(&ctx.rng);
+                                            let mut guard =
+                                                seq_rng.lock().expect("could not lock rng mutex");
+                                            crate::sampler::Sampler::draw_cuda_resident_uniform(
+                                                &mut guard,
+                                            )
+                                        };
+                                        let mut acc = 0.0f32;
+                                        let mut chosen = 0usize;
+                                        for (idx, &p) in probs.iter().enumerate() {
+                                            acc += p;
+                                            if u <= acc {
+                                                chosen = idx;
+                                                break;
+                                            }
+                                        }
+                                        let ids_row: Vec<u32> =
+                                            top_i.iter().map(|&x| x as u32).collect();
+                                        let d_tok = ids_row[chosen];
+                                        contexts[0].push(d_tok);
+                                        sparse_ids.extend_from_slice(&ids_row);
+                                        sparse_probs.extend_from_slice(&probs);
+                                        sparse_device = Some(step_logits.device().clone());
+                                        used_sparse = true;
+                                        d_tok_opt = Some(d_tok);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let d_tok = if let Some(tok) = d_tok_opt {
+                    tok
+                } else {
+                    let drafts =
+                        sample_draft_rows(&step_logits, ctx.sequences, &mut contexts, &ctx.rng)?;
+                    #[cfg(feature = "cuda")]
+                    if !greedy_cuda {
+                        logits.push(step_logits);
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    logits.push(step_logits);
+                    drafts[0]
+                };
+                draft_tokens.push(d_tok);
+                if step + 1 == n_predict {
+                    break;
+                }
+                cursor_pos += 1;
+                for v in cursor_mrope.iter_mut() {
+                    *v += 1;
+                }
+                let chain_row = [DraftRow {
+                    seq_id,
+                    position: cursor_pos,
+                    token: d_tok,
+                    mrope: cursor_mrope,
+                }];
+                cur_hidden = Self::drafter_forward_contiguous(
+                    host,
+                    &chain_row,
+                    cur_hidden.chain(),
+                    cursor_pos,
+                )?;
+            }
+
+            if n_predict > 1 {
+                host.mtp_truncate_contiguous(base_len)?;
+                if let Some(snap) = aux_snap.as_deref() {
+                    host.mtp_restore_contiguous_aux(snap);
+                }
+            }
+
+            #[cfg(feature = "cuda")]
+            if used_sparse {
+                if let (Some((k, _)), Some(dev)) = (sparse_topk_k, sparse_device) {
+                    if sparse_ids.len() == n_predict * k && sparse_probs.len() == n_predict * k {
+                        let ids_t = Tensor::from_vec(sparse_ids, (n_predict, k), &dev)?;
+                        let probs_t = Tensor::from_vec(sparse_probs, (n_predict, k), &dev)?;
+                        return Ok(Some(SpeculativeProposalBatch::new(vec![
+                            SpeculativeProposal::with_sparse_probs(draft_tokens, ids_t, probs_t)?,
+                        ])));
+                    }
+                }
+            }
+            #[cfg(feature = "cuda")]
+            if greedy_cuda && logits.is_empty() {
+                return Ok(Some(SpeculativeProposalBatch::new(vec![
+                    SpeculativeProposal::new(draft_tokens),
+                ])));
+            }
+
+            // `[n_predict, 1, vocab]` -> `[n_predict, vocab]`
+            let logits = Tensor::stack(&logits, 1)?.get(0)?;
+            return Ok(Some(SpeculativeProposalBatch::new(vec![
+                SpeculativeProposal::with_logits(draft_tokens, logits),
+            ])));
+        }
+
         let SpeculativeKvCache::Paged {
             metadata: paged_meta,
             kv_cache,

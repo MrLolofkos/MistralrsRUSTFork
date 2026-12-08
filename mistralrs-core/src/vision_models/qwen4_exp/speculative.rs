@@ -85,6 +85,56 @@ impl BuiltinMtpHost for Qwen4ExpModel {
     fn mtp_full_capture(&self) -> Option<SpecCapture> {
         self.text.last_full_capture()
     }
+
+    fn mtp_supports_contiguous(&self) -> bool {
+        self.text.mtp.is_some()
+    }
+
+    fn mtp_forward_contiguous(
+        &self,
+        input_embeds: &Tensor,
+        target_hidden: &Tensor,
+        positions: &Tensor,
+        kv_offset: usize,
+    ) -> Result<MtpDraftOutput> {
+        self.mtp_head()?
+            .forward_contiguous(input_embeds, target_hidden, positions, kv_offset)
+    }
+
+    fn mtp_truncate_contiguous(&self, len: usize) -> Result<()> {
+        if let Some(m) = &self.text.mtp {
+            m.truncate_contiguous_kv(len)?;
+        }
+        Ok(())
+    }
+
+    fn mtp_snapshot_contiguous_aux(&self) -> Result<Option<Box<dyn std::any::Any + Send + Sync>>> {
+        #[cfg(feature = "cuda")]
+        {
+            if let Some(m) = &self.text.mtp {
+                if let Some(snap) = m.snapshot_qsa_aux()? {
+                    return Ok(Some(Box::new(snap)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn mtp_restore_contiguous_aux(&self, snap: &(dyn std::any::Any + Send + Sync)) {
+        #[cfg(feature = "cuda")]
+        {
+            if let (Some(m), Some(s)) = (
+                &self.text.mtp,
+                snap.downcast_ref::<super::qsa::QsaDraftRollbackMark>(),
+            ) {
+                m.restore_qsa_aux(s);
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = snap;
+        }
+    }
 }
 
 impl SpeculativeTargetMixin for Qwen4ExpModel {
@@ -144,6 +194,17 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
                     .store(config.n_predict.is_none(), Ordering::Relaxed);
                 self.text.set_store_spec_hidden(true);
                 self.text.set_enable_verify_rollback(true);
+                // Enable fused CUDA GDN TransitionLog on contiguous MTP so 30 GDN layers use the
+                // fused checkpoint kernel + O(1) GPU commit instead of 60 MB state clones + 30-layer replay!
+                #[cfg(feature = "cuda")]
+                if !self.text.use_paged && self.text.supports_recurrent_speculative_transitions() {
+                    let lanes = (n_predict + 1).min(crate::cuda::gdn::GDN_SPEC_FUSED_MAX_TOKENS);
+                    let _ = self.text.cache.hybrid().configure_transition_lanes(lanes)?;
+                    let _ = self.text.reserve_recurrent_transition_storage()?;
+                    tracing::info!(
+                        "Qwen4ExpModel: enabled fused CUDA GDN TransitionLog for contiguous MTP (lanes={lanes})"
+                    );
+                }
                 // A base-type copy of the promoted lm_head makes drafting cheaper without touching verification
                 let draft_head = config
                     .draft_lm_head_isq
@@ -170,8 +231,16 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
         self.mtp_n_predict() > 0 || self.prompt_lookup_proposer.is_enabled()
     }
 
+    fn supports_contiguous_mtp(&self) -> bool {
+        self.text.mtp.is_some()
+    }
+
     fn speculative_prefix_replay(&self) -> SpeculativePrefixReplay {
-        if self.mtp_n_predict() > 0 {
+        #[cfg(feature = "cuda")]
+        let paged = self.text.use_paged;
+        #[cfg(not(feature = "cuda"))]
+        let paged = false;
+        if self.mtp_n_predict() > 0 && paged {
             BUILTIN_MTP_PREFIX_REPLAY
         } else {
             SpeculativePrefixReplay::NotRequired
@@ -285,6 +354,10 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
     fn release_speculative_sequences(&mut self, seq_ids: &[usize]) -> Result<()> {
         let flush_result = self.text.flush_recurrent_transitions_for_sequences(seq_ids);
         self.mtp_proposer.release_sequences(seq_ids);
+        self.mtp_proposer.release_sequences(&[usize::MAX]);
+        if let Some(m) = &self.text.mtp {
+            m.reset_contiguous_kv();
+        }
         flush_result
     }
 

@@ -575,9 +575,14 @@ where
                 .speculative_commit(&commit_rows)
         },
         |target| {
-            // Publish rolled-back contiguous KV cache into `seq.normal_cache()` BEFORE
-            // `cache_finished_sequence` snapshots KV + GDN/PLE + QSA at `keep_len` (Bug #2 fix).
-            if target.supports_contiguous_speculative() {
+            // Publish rolled-back contiguous KV cache into `seq.normal_cache()` ONLY when at least
+            // one sequence finishes so `cache_finished_sequence` snapshots KV + GDN/PLE + QSA cleanly
+            // without paying per-step cache cloning overhead on live decode steps.
+            if target.supports_contiguous_speculative()
+                && seqs
+                    .iter()
+                    .any(|seq| matches!(seq.getstate(), SequenceState::Done(_)))
+            {
                 target.clone_out_cache(seqs);
             }
             for (seq, outcome) in seqs.iter_mut().zip(outcomes.iter()) {

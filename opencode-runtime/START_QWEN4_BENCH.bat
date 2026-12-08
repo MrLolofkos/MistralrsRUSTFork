@@ -1,4 +1,4 @@
-@echo off
+﻿@echo off
 chcp 65001 >nul
 setlocal EnableExtensions
 
@@ -11,7 +11,7 @@ if exist "%EXE_NEW%" (
     move /Y "%EXE_NEW%" "%EXE%" >nul 2>&1
     if not errorlevel 1 echo [INFO] Upgraded mistralrs.exe to latest optimized build.
 )
-set "MODEL_DIR=C:\Users\Coca Cola\Desktop\AI\models\Qwen4-35B-A3B-Heretic"
+set "MODEL_DIR=%USERPROFILE%\Desktop\AI\models\Qwen4-35B-A3B-Heretic"
 set "MODEL_FILE=Qwen4-35B-A3B-Heretic-Q6_K.gguf"
 
 set "PATH=C:\CUDA\v13.4\bin;C:\CUDA\v13.4\bin\x64;%ROOT%\tools\cudalibs\bin;%PATH%"

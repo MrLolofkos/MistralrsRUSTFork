@@ -749,10 +749,31 @@ impl Engine {
         if let Some(defaults) = get_mut_arcmutex!(self.pipeline).generation_defaults() {
             request.sampling_params.fill_model_defaults(&defaults);
         }
+        if request.sampling_params.top_k.is_none() {
+            if let Ok(raw) = std::env::var("MISTRALRS_DEFAULT_TOP_K") {
+                if let Ok(parsed) = raw.trim().parse::<usize>() {
+                    if parsed > 0 {
+                        request.sampling_params.top_k = Some(parsed);
+                    }
+                }
+            }
+        }
+        // Server-side default top_k (`MISTRALRS_DEFAULT_TOP_K`, e.g. Qwen's official 20) when the client
+        // (OpenCode / LocalMind) omits it: keeps temp+top_p requests on the GPU-resident sampler and GPU
+        // sparse speculative verification instead of CPU-sorting the full 248K vocab every token.
         let topk = request
             .sampling_params
             .top_k
             .map(|x| x as i64)
+            .or_else(|| {
+                static DEFAULT_TOP_K: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
+                *DEFAULT_TOP_K.get_or_init(|| {
+                    std::env::var("MISTRALRS_DEFAULT_TOP_K")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<i64>().ok())
+                        .filter(|&k| k > 0)
+                })
+            })
             .unwrap_or(-1);
         let topp = request.sampling_params.top_p.unwrap_or(1.0);
         let minp = request.sampling_params.min_p.unwrap_or(0.0);
@@ -943,14 +964,39 @@ impl Engine {
                 }
                 pipeline.tokenizer()
             };
-            if let Some(limit) = request.sampling_params.reasoning_max_tokens {
-                let tokenizer = handle_request_error!(
-                    tokenizer.ok_or_else(|| anyhow::anyhow!(
-                        "reasoning_max_tokens / thinking.budget_tokens requires a tokenizer"
-                    )),
-                    request.response
-                );
-                handle_request_error!(seq.set_reasoning_budget(limit, tokenizer), request.response);
+            let effective_reasoning_limit = request
+                .sampling_params
+                .reasoning_max_tokens
+                .or_else(|| {
+                    if !seq.has_reasoning_state()
+                        || !matches!(request.constraint, crate::Constraint::None)
+                        || request.return_raw_logits
+                    {
+                        return None;
+                    }
+                    std::env::var("MISTRALRS_REASONING_MAX_TOKENS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .filter(|&limit| limit > 0)
+                        .map(|limit| match request.sampling_params.max_len {
+                            Some(max_len) if max_len >= 64 => limit.min((max_len * 3) / 4).max(1),
+                            _ => limit,
+                        })
+                });
+            if let Some(limit) = effective_reasoning_limit {
+                if request.sampling_params.reasoning_max_tokens.is_some() {
+                    let tokenizer = handle_request_error!(
+                        tokenizer.ok_or_else(|| anyhow::anyhow!(
+                            "reasoning_max_tokens / thinking.budget_tokens requires a tokenizer"
+                        )),
+                        request.response
+                    );
+                    handle_request_error!(seq.set_reasoning_budget(limit, tokenizer), request.response);
+                } else if let Some(tokenizer) = tokenizer {
+                    if seq.set_reasoning_budget(limit, tokenizer.clone()).is_err() {
+                        seq.configure_reasoning_tokenizer(&tokenizer);
+                    }
+                }
             } else if let Some(tokenizer) = tokenizer {
                 seq.configure_reasoning_tokenizer(&tokenizer);
             }
@@ -1058,6 +1104,7 @@ impl Engine {
                         self.logger.add_prefix_cache_hit();
                     }
 
+                    let mut pending_unpaged_aux = None;
                     if recurrent_snapshots.is_some() || unpaged_aux.is_some() {
                         let restore_result = {
                             let pipeline = get_mut_arcmutex!(self.pipeline);
@@ -1074,9 +1121,10 @@ impl Engine {
                                 }
                             }
                             if res.is_ok() {
-                                if let Some(aux) = unpaged_aux.as_deref() {
-                                    res = pipeline.restore_unpaged_aux_state(aux);
-                                }
+                                // Defer unpaged QSA aux restore onto `Sequence` until its prompt step runs
+                                // so concurrent/queued requests (e.g. OpenCode title generator or LocalMind)
+                                // never clobber an actively decoding sequence's `QsaAttention` state!
+                                pending_unpaged_aux = unpaged_aux;
                             }
                             res
                         };
@@ -1117,8 +1165,9 @@ impl Engine {
                         let gpu_limit = std::env::var("MISTRALRS_QSA_GPU_KV_LIMIT")
                             .ok()
                             .and_then(|v| v.trim().parse::<usize>().ok())
-                            .unwrap_or(49_152);
-                        if offset <= gpu_limit {
+                            .unwrap_or(16_384);
+                        let total_prompt_len = offset.saturating_add(toks.len());
+                        if total_prompt_len <= gpu_limit {
                             for layer in normal.iter_mut().flatten() {
                                 if let crate::pipeline::KvCache::Normal { k, v } = layer {
                                     if let Some(t) = k.all_data.as_ref() {
@@ -1137,6 +1186,27 @@ impl Engine {
                                     }
                                 }
                             }
+                        } else {
+                            // Staying on Host-KV (> gpu_limit): clone into an owned mutable CPU buffer
+                            // so `SingleCache::append` (`slice_set`) never mutates immutable PrefixCache memory!
+                            for layer in normal.iter_mut().flatten() {
+                                if let crate::pipeline::KvCache::Normal { k, v } = layer {
+                                    if let Some(t) = k.all_data.as_ref() {
+                                        if t.device().is_cpu() {
+                                            if let Ok(owned) = t.copy() {
+                                                k.all_data = Some(owned);
+                                            }
+                                        }
+                                    }
+                                    if let Some(t) = v.all_data.as_ref() {
+                                        if t.device().is_cpu() {
+                                            if let Ok(owned) = t.copy() {
+                                                v.all_data = Some(owned);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     if !retain_prefix_cached_images {
@@ -1144,6 +1214,7 @@ impl Engine {
                     }
                     seq.keep_num_audios(audios_to_keep);
                     seq.keep_num_video_frames(video_frames_to_keep);
+                    seq.set_pending_unpaged_aux(pending_unpaged_aux);
                     seq.prefill_v2_normal(normal, toks, offset)
                 }
                 None => seq,
